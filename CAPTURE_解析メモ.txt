@@ -1,0 +1,40 @@
+====================================================
+ 2026-12-02 キャプチャB 解析結果 (iPhone / Proxyman)
+====================================================
+【確定したこと】
+・発行コマンドは login.Signup
+  params: {device_platform_id, device_unique_id}
+  header: previous-step = 2
+  返却: {login_id (例 699-904-764), token}
+・その前に GetSystemInfo {client_type} を1発 (実機フロー)
+・login.Authorize {login_id, token, device_unique_id} → session_key
+・app_key は不変: 7c9d0aa11e19e0dc6115da571aa450b2
+・app_version は 23.1.0 (config を 23.0.0 → 23.1.0 に更新済)
+・d9-val は端末ごとの値 (iOS実測 e5d03b)
+
+【チュートリアル実測シーケンス】(全て status 200)
+ GetTutorialPhase → SetIntro{team_id} → SetUserName →
+ exhibition.GetExhibitionInfo → DoPracticeMatch →
+ SetZone{is_success:1} → SetYama{is_success:1} → DoPracticeMatch →
+ SetPitching{is_success:1} → SetGameStart → DoTutorialMatch →
+ SetGameEnd{mg_req_ratio:350} → GetTutorialProfile →
+ SetProfileTeam{team_id} → GetTutorialPhase(=11) →
+ user.GetUserInfo{location:1} → user.GetUserSystemInfo →
+ user.GetClientctlInfo → analyze.SetFraudDetection{codes:""} →
+ tutorial.SetFinish
+ その後 pennant.GetPennantV2 が正常応答 (Vロード到達確認)
+
+【このパッチでの反映】
+・account_creator.create_full_account の手順を上記に差し替え
+・psp_client.complete_tutorial も同じ手順に差し替え
+・AccountSession に previous-step ヘッダ対応を追加
+・config.app_version を 23.1.0 に更新
+
+【注意】
+・キャプチャは iOS (platform_id=1 / client_type=1)。
+  Bot は Android 前提 (platform_id=2 / client_type=2) で
+  同じ手順を踏む。コマンド名と手順は共通のはずだが、
+  Android 実機での通し確認はまだ
+・初回テストは必ず捨て垢相当 (新規発行そのもの) で。
+  /新規発行 コマンドから1回だけ実行して結果を確認すること
+====================================================

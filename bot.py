@@ -1,0 +1,883 @@
+"""プロスピA Vロード 自動代行 Discord Bot — 販売用最小構成
+
+スラッシュコマンド (管理者のみ):
+    /販売パネル     販売パネルを設置
+    /新規発行       新規アカウント作成 → 引き継ぎ情報を DM
+
+顧客は一切スラッシュコマンドを使いません。
+販売パネルのボタン → 引き継ぎ入力 → 自動代行開始 → DM に進捗配信。
+停止・状況確認も DM 内のボタンだけで完結します。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import logging.handlers
+import time
+from typing import Any
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from config import DATA_DIR, LOG_FILE, env, load_env
+from storage import Account, AccountStore
+from vroad_runner import VroadRunner, VroadStatus
+
+load_env()
+
+TOKEN = env("DISCORD_TOKEN")
+DISCORD_GUILD_ID = int(env("DISCORD_GUILD_ID", "0") or "0")
+LOG_LEVEL = env("LOG_LEVEL", "INFO")
+
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(asctime)s %(levelname)s %(name)s | %(message)s",
+    handlers=[
+        logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=5_000_000,
+                                             backupCount=5, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger("vroad_bot")
+
+
+intents = discord.Intents.default()
+intents.message_content = False
+
+
+class VroadBot(commands.Bot):
+    def __init__(self) -> None:
+        super().__init__(command_prefix="!", intents=intents)
+        self.store = AccountStore()
+        self.statuses: dict[int, dict[str, VroadStatus]] = {}
+        self.signup_lock = asyncio.Lock()
+        self.takeover_lock = asyncio.Lock()
+        self.paypay_pending_login: dict[int, Any] = {}
+        self.pending_orders: dict[int, dict[str, Any]] = {}
+
+    def get_status(self, uid: int, login_id: str) -> VroadStatus | None:
+        return self.statuses.get(uid, {}).get(login_id)
+
+    def set_status(self, uid: int, login_id: str, st: VroadStatus) -> None:
+        self.statuses.setdefault(uid, {})[login_id] = st
+
+    def running_statuses(self, uid: int) -> dict[str, VroadStatus]:
+        return {lid: s for lid, s in self.statuses.get(uid, {}).items() if s.running}
+
+    async def setup_hook(self) -> None:
+        self.add_view(SalesPanel())
+        self.add_view(PayConfirmView())
+        if DISCORD_GUILD_ID:
+            guild = discord.Object(id=DISCORD_GUILD_ID)
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            # 過去のグローバル登録が残っているとコマンドが二重表示されるため掃除
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+        else:
+            await self.tree.sync()
+        log.info("slash commands synced")
+
+
+bot = VroadBot()
+
+
+async def _send_or_dm(interaction: discord.Interaction, content: str,
+                       ephemeral: bool = True) -> None:
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(content, ephemeral=ephemeral)
+        else:
+            await interaction.response.send_message(content, ephemeral=ephemeral)
+    except discord.HTTPException as e:
+        log.warning("send fail: %s", e)
+
+
+def _is_admin(interaction: discord.Interaction) -> bool:
+    """管理者権限 (サーバー所有者 or Administrator 権限) 持ちか判定。
+    default_permissions だけではオーバーライドされるケースがあるので関数内で再チェック。"""
+    if interaction.guild is None:
+        return False
+    perms = getattr(interaction.user, "guild_permissions", None)
+    if perms is None:
+        return False
+    return perms.administrator
+
+
+# 価格 (/価格設定 コマンドで変更可。data/prices.json に保存される)
+PRICES: dict[str, int] = {"rank": 250, "laps10": 550}
+_PRICES_FILE = DATA_DIR / "prices.json"
+
+
+def _load_prices() -> None:
+    try:
+        import json as _json
+        d = _json.loads(_PRICES_FILE.read_text(encoding="utf-8"))
+        for k in PRICES:
+            if k in d and int(d[k]) >= 0:
+                PRICES[k] = int(d[k])
+    except Exception:
+        pass
+
+
+def _save_prices() -> None:
+    import json as _json
+    _PRICES_FILE.write_text(
+        _json.dumps(PRICES, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+_load_prices()
+
+# 無料ロール (指定ロールの人は支払いなし・無制限。data/free_role.json に保存)
+FREE_ROLE: dict[str, int] = {"role_id": 0}
+_FREE_ROLE_FILE = DATA_DIR / "free_role.json"
+
+
+def _load_free_role() -> None:
+    try:
+        import json as _json
+        d = _json.loads(_FREE_ROLE_FILE.read_text(encoding="utf-8"))
+        FREE_ROLE["role_id"] = int(d.get("role_id", 0) or 0)
+    except Exception:
+        pass
+
+
+def _save_free_role() -> None:
+    import json as _json
+    _FREE_ROLE_FILE.write_text(
+        _json.dumps(FREE_ROLE, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+_load_free_role()
+
+
+def _is_free_user(user) -> bool:
+    """無料ロールが付いたユーザーか"""
+    rid = FREE_ROLE["role_id"]
+    if not rid:
+        return False
+    roles = getattr(user, "roles", None)
+    if not roles:
+        return False
+    return any(int(r.id) == int(rid) for r in roles)
+
+
+def _price_for_laps(laps: int) -> int:
+    return ((laps + 9) // 10) * PRICES["laps10"]
+
+
+TEAM_NAMES = {
+    1: "読売ジャイアンツ", 2: "阪神タイガース", 3: "中日ドラゴンズ",
+    4: "横浜DeNAベイスターズ", 5: "広島東洋カープ", 6: "東京ヤクルトスワローズ",
+    7: "北海道日本ハムファイターズ", 8: "東北楽天ゴールデンイーグルス",
+    9: "埼玉西武ライオンズ", 10: "千葉ロッテマリーンズ",
+    11: "オリックス・バファローズ", 12: "福岡ソフトバンクホークス",
+}
+
+
+def _build_lap_takeover_modal(default_laps: int, use_energy: bool,
+                               product_label: str) -> type:
+    class LapTakeover(discord.ui.Modal, title=f"引き継ぎ入力 ({product_label})"):
+        inheritance_id = discord.ui.TextInput(
+            label="引き継ぎコード (trans_cd, 8 文字)",
+            placeholder="例: 4ghszm7k",
+            required=True, min_length=4, max_length=16,
+        )
+        password = discord.ui.TextInput(
+            label="引き継ぎパスワード",
+            placeholder="データ引き継ぎ設定で設定したパスワード",
+            required=True, min_length=4, max_length=64,
+        )
+        laps = discord.ui.TextInput(
+            label="周回数 (10単位)", placeholder=str(default_laps),
+            required=True, min_length=1, max_length=5, default=str(default_laps),
+        )
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            try:
+                n = int(self.laps.value)
+            except Exception:
+                await interaction.response.send_message("周回数が不正", ephemeral=True)
+                return
+            await _run_takeover(interaction, self.inheritance_id.value.strip(),
+                                self.password.value.strip(), n, use_energy,
+                                product_label)
+    return LapTakeover
+
+
+# ---------------------------------------------------------------------------
+# PayPay 連携 (運営アカウントで請求リンク発行 → 取引番号で支払い確認)
+# ---------------------------------------------------------------------------
+try:
+    import paypay_client as pp
+except Exception:  # ライブラリ不足でも Bot 自体は動かす
+    pp = None  # type: ignore
+
+_USED_ORDERS_FILE = DATA_DIR / "used_orders.json"
+
+
+def _paypay_ready() -> bool:
+    try:
+        return bool(pp and pp.is_ready())
+    except Exception:
+        return False
+
+
+def _load_used_orders() -> set:
+    try:
+        import json as _json
+        return set(_json.loads(_USED_ORDERS_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        return set()
+
+
+def _mark_order_used(canonical_id: str) -> None:
+    import json as _json
+    used = _load_used_orders()
+    used.add(canonical_id)
+    _USED_ORDERS_FILE.write_text(
+        _json.dumps(sorted(used), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+class PayOrderModal(discord.ui.Modal, title="支払い確認 (取引番号の入力)"):
+    order_id = discord.ui.TextInput(
+        label="PayPayの取引番号",
+        placeholder="支払い完了画面 / 取引履歴に表示される番号",
+        required=True, min_length=4, max_length=64,
+    )
+
+    def __init__(self, uid: int):
+        super().__init__()
+        self.uid = uid
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        pending = bot.pending_orders.get(self.uid)
+        if not pending:
+            await interaction.response.send_message(
+                "支払い待ちの注文がありません", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            ok, msg, detail = await pp.verify_payment(
+                pending["amount"], self.order_id.value)
+        except Exception as e:
+            await interaction.followup.send(f"❌ 確認エラー: {e}", ephemeral=True)
+            return
+        if not ok:
+            await interaction.followup.send(f"❌ {msg}", ephemeral=True)
+            return
+        canonical = pp.canonical_order_id(detail, self.order_id.value)
+        if canonical in _load_used_orders():
+            await interaction.followup.send(
+                "❌ この取引番号は既に使用済みです", ephemeral=True)
+            return
+        _mark_order_used(canonical)
+        bot.pending_orders.pop(self.uid, None)
+        await interaction.followup.send(
+            f"✅ 支払い確認OK ({pending['amount']:,}円)。代行を開始します",
+            ephemeral=True)
+        await _execute_order(
+            interaction, pending["trans_cd"], pending["password"],
+            pending["laps"], pending["use_energy"], pending["product_label"])
+
+
+class PayConfirmView(discord.ui.View):
+    """支払い確認ビュー (押した本人の支払い待ち注文が対象)。"""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="💴 取引番号を入力して確認", style=discord.ButtonStyle.primary,
+                       custom_id="pay_confirm_btn")
+    async def confirm_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
+        if interaction.user.id not in bot.pending_orders:
+            await interaction.response.send_message(
+                "支払い待ちの注文がありません", ephemeral=True)
+            return
+        await interaction.response.send_modal(PayOrderModal(interaction.user.id))
+
+    @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary,
+                       custom_id="pay_cancel_btn")
+    async def cancel_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
+        if bot.pending_orders.pop(interaction.user.id, None):
+            await interaction.response.send_message("注文をキャンセルしました", ephemeral=True)
+        else:
+            await interaction.response.send_message(
+                "支払い待ちの注文がありません", ephemeral=True)
+
+
+async def _run_takeover(interaction: discord.Interaction,
+                        inheritance_id: str, password: str,
+                        laps: int, use_energy: bool, product_label: str) -> None:
+    """注文の入口。PayPay が使える場合は支払い確認後に _execute_order へ。"""
+    price = _price_for_laps(laps) if product_label.startswith("★M") else PRICES["rank"]
+    if not _paypay_ready() or price <= 0 or _is_free_user(interaction.user):
+        await _execute_order(interaction, inheritance_id, password,
+                             laps, use_energy, product_label)
+        return
+    uid = interaction.user.id
+    if uid in bot.pending_orders:
+        await interaction.response.send_message(
+            "既に支払い待ちの注文があります。DMのリンクから支払いを完了するか、"
+            "キャンセルしてから新しい注文をしてください", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        link = await pp.create_billing_link(price)
+    except Exception as e:
+        await interaction.followup.send(
+            f"❌ 請求リンクの発行に失敗しました: {e}", ephemeral=True)
+        return
+    bot.pending_orders[uid] = {
+        "trans_cd": inheritance_id, "password": password, "laps": laps,
+        "use_energy": use_energy, "product_label": product_label, "amount": price,
+    }
+    embed = discord.Embed(title="💴 お支払いのお願い", color=0x00B900)
+    embed.add_field(name="商品", value=product_label, inline=False)
+    embed.add_field(name="金額", value=f"{price:,}円", inline=True)
+    embed.add_field(name="請求リンク", value=link, inline=False)
+    embed.description = (
+        "リンクから支払いを完了したら、下のボタンから **取引番号** を入力してください。\n"
+        "確認が取れ次第、自動で代行を開始します。")
+    try:
+        await interaction.user.send(embed=embed, view=PayConfirmView())
+        await interaction.followup.send(
+            f"💴 請求リンクを DM に送りました ({price:,}円)。支払い後に取引番号を入力してください",
+            ephemeral=True)
+    except discord.HTTPException:
+        await interaction.followup.send(
+            "DMを送れませんでした。DMを開放してから注文し直してください", ephemeral=True)
+        bot.pending_orders.pop(uid, None)
+
+
+async def _execute_order(interaction: discord.Interaction,
+                         inheritance_id: str, password: str,
+                         laps: int, use_energy: bool, product_label: str) -> None:
+    from psp_client import PspClient, PspApiError
+    from device_profiles import pick as pick_profile
+    from account_creator import new_device_unique_id
+
+    await interaction.response.defer(ephemeral=True)
+
+    prof = pick_profile()
+    device_id = new_device_unique_id()
+    async with PspClient(login_id="", token="", device_unique_id=device_id,
+                         d9_val="error:empty uc.", user_agent=prof.user_agent()) as c:
+        try:
+            await c.get_system_info()
+        except PspApiError:
+            pass
+        async with bot.takeover_lock:
+            res = await c.takeover_by_password(inheritance_id, password)
+
+    if not res.get("ok"):
+        step = res.get("step", "?")
+        await interaction.followup.send(
+            f"❌ 引き継ぎ失敗 ({step}):\n" + "\n".join(res.get("errors", []))[:1500],
+            ephemeral=True)
+        return
+
+    acc = Account(
+        discord_user_id=interaction.user.id,
+        login_id=res["login_id"], token=res["token"],
+        device_unique_id=device_id,
+        user_agent=prof.user_agent(), device_name=prof.model,
+        note=f"{product_label} ({laps}周 / エナジー{'有' if use_energy else '無'})",
+        use_energy=use_energy,
+        target_laps=laps,
+    )
+    bot.store.add(acc)
+
+    prev = res.get("preview") or {}
+    raw = res.get("raw") or {}
+    user = interaction.user
+
+    team_name = TEAM_NAMES.get(prev.get("team_id"), f"team_id={prev.get('team_id')}")
+    status_embed = discord.Embed(title="🔗 引き継ぎ成功 — アカウント情報", color=0x00C851)
+    status_embed.add_field(name="プレイヤー名", value=prev.get("user_name", "-"), inline=True)
+    status_embed.add_field(name="球団", value=team_name, inline=True)
+    status_embed.add_field(name="プレイヤー Lv", value=str(prev.get("level", "-")), inline=True)
+    status_embed.add_field(name="登録日", value=prev.get("regist_time", "-"), inline=True)
+    status_embed.add_field(name="最終ログイン", value=prev.get("last_access", "-"), inline=True)
+    status_embed.add_field(
+        name="BAN 状態",
+        value=f"あり ⚠ 回数={prev.get('ban_cnt')}" if prev.get("ban") else "なし",
+        inline=True)
+    status_embed.add_field(
+        name="削除リクエスト",
+        value="あり ⚠" if raw.get("request_user_delete") else "なし",
+        inline=True)
+    status_embed.add_field(
+        name="引き継ぎ残回数",
+        value=str(raw.get("remaining", "-")),
+        inline=True)
+    status_embed.add_field(name="商品", value=product_label, inline=False)
+    status_embed.add_field(
+        name="目標周回",
+        value=f"{laps} 周 (エナジー{'有' if use_energy else '無'})",
+        inline=False)
+    try:
+        await user.send(embed=status_embed,
+                         view=DMControlView(interaction.user.id, res["login_id"]))
+    except discord.HTTPException:
+        pass
+
+    status = VroadStatus(account=acc, store=bot.store)
+    delivered = {"count": 0}
+
+    async def on_event(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "vroad_status" and payload.get("rem_cnt") == 0:
+            delivered["count"] += 1
+            try:
+                await user.send(f"🏆 {delivered['count']}/{laps} 周完了")
+            except discord.HTTPException:
+                pass
+            if delivered["count"] >= laps:
+                status.request_stop(f"目標 {laps} 周達成")
+        elif kind == "session_end":
+            try:
+                await user.send(
+                    f"✅ {product_label} 代行完了\n"
+                    f"周回 {delivered['count']}/{laps}\n"
+                    f"引き継ぎ ID/パスワードはそのまま有効、Bot 側データは削除します。")
+            except discord.HTTPException:
+                pass
+            bot.store.remove(interaction.user.id, acc.login_id)
+
+    status.on_event = on_event
+    runner = VroadRunner(status)
+    status.task = asyncio.create_task(runner.run(), name=f"takeover-{acc.login_id}")
+    bot.set_status(interaction.user.id, acc.login_id, status)
+
+    price = _price_for_laps(laps) if product_label.startswith("★M") else PRICES["rank"]
+    await interaction.followup.send(
+        f"✅ {product_label} 代行開始\n"
+        f"login_id = `{res['login_id']}` 周回 {laps} 料金 {price:,} 円\n"
+        f"進捗は DM に流します",
+        ephemeral=True)
+
+
+class DMControlView(discord.ui.View):
+    """顧客の DM に添付するコントロールボタン (状況/停止)。
+    custom_id に login_id を埋めて誰の代行かを識別。"""
+
+    def __init__(self, uid: int, login_id: str):
+        super().__init__(timeout=None)
+        self.uid = uid
+        self.login_id = login_id
+        # 動的 custom_id を 2 ボタンに割り当て
+        self.children[0].custom_id = f"ctrl_status_{uid}_{login_id}"
+        self.children[1].custom_id = f"ctrl_stop_{uid}_{login_id}"
+
+    @discord.ui.button(label="📊 進捗確認", style=discord.ButtonStyle.primary)
+    async def status_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
+        if interaction.user.id != self.uid:
+            await interaction.response.send_message("他人の代行は操作できません", ephemeral=True)
+            return
+        st = bot.get_status(self.uid, self.login_id)
+        if not st:
+            await interaction.response.send_message("履歴がありません", ephemeral=True)
+            return
+        s = st.stats
+        elapsed = int((s.finished_at or time.time()) - s.started_at)
+        state = "▶ 稼働中" if st.running else "■ 停止"
+        body = (
+            f"{state}  `{self.login_id}`\n"
+            f"試合: {s.matches_done}  (勝 {s.matches_won} / 負 {s.matches_lost})\n"
+            f"経過: {elapsed}s\n"
+            f"スタミナ: {s.last_stamina}  エナジー: {s.last_energy}  Vメダル: {s.last_medal}\n"
+            f"停止理由: {s.stopped_reason or '-'}"
+        )
+        await interaction.response.send_message(body, ephemeral=False)
+
+    @discord.ui.button(label="🛑 代行停止", style=discord.ButtonStyle.danger)
+    async def stop_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
+        if interaction.user.id != self.uid:
+            await interaction.response.send_message("他人の代行は停止できません", ephemeral=True)
+            return
+        st = bot.get_status(self.uid, self.login_id)
+        if not st or not st.running:
+            await interaction.response.send_message("稼働中の代行はありません", ephemeral=True)
+            return
+        st.request_stop("customer_dm")
+        await interaction.response.send_message(
+            f"🛑 停止要求を受け付けました。現在試合終了後に停止します。", ephemeral=False)
+
+
+class SalesPanel(discord.ui.View):
+    """販売パネル。ボタンラベルの価格は生成時点の PRICES を使う
+    (価格変更後は /販売パネル を再設置すると新しい表示になる)。"""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        defs = [
+            ("buy_rank",     f"★1〜★8 各1回 日本一 ({PRICES['rank']}円)", discord.ButtonStyle.danger,    self.buy_rank),
+            ("buy_m10",      f"★M 10周 ({PRICES['laps10']}円)",            discord.ButtonStyle.primary,   self.buy_m10),
+            ("buy_m20",      f"★M 20周 ({PRICES['laps10']*2}円)",          discord.ButtonStyle.primary,   self.buy_m20),
+            ("buy_m30",      f"★M 30周 ({PRICES['laps10']*3}円)",          discord.ButtonStyle.primary,   self.buy_m30),
+            ("buy_mcustom",  "★M 周回数カスタム",                            discord.ButtonStyle.success,   self.buy_mcustom),
+            ("buy_rank_eng", f"エナジーあり ★1〜★8 ({PRICES['rank']}円)",   discord.ButtonStyle.secondary, self.buy_rank_energy),
+        ]
+        for cid, label, style, cb in defs:
+            btn = discord.ui.Button(label=label, style=style, custom_id=cid)
+            btn.callback = cb
+            self.add_item(btn)
+
+    async def buy_rank(self, interaction: discord.Interaction):
+        Modal = _build_lap_takeover_modal(1, False, "★1〜★8 各1回")
+        await interaction.response.send_modal(Modal())
+
+    async def buy_m10(self, interaction: discord.Interaction):
+        Modal = _build_lap_takeover_modal(10, False, "★M 10周")
+        await interaction.response.send_modal(Modal())
+
+    async def buy_m20(self, interaction: discord.Interaction):
+        Modal = _build_lap_takeover_modal(20, False, "★M 20周")
+        await interaction.response.send_modal(Modal())
+
+    async def buy_m30(self, interaction: discord.Interaction):
+        Modal = _build_lap_takeover_modal(30, False, "★M 30周")
+        await interaction.response.send_modal(Modal())
+
+    async def buy_mcustom(self, interaction: discord.Interaction):
+        Modal = _build_lap_takeover_modal(10, False, "★M カスタム")
+        await interaction.response.send_modal(Modal())
+
+    async def buy_rank_energy(self, interaction: discord.Interaction):
+        Modal = _build_lap_takeover_modal(1, True, "★1〜★8 エナジー有")
+        await interaction.response.send_modal(Modal())
+
+
+@bot.tree.command(name="販売パネル",
+                  description="販売パネルを設置 (サーバー管理者向け)")
+@app_commands.default_permissions(administrator=True)
+async def psp_panel(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    embed = discord.Embed(
+        title="🏆 プロスピA Vロード 日本一 代行サービス",
+        description=(
+            "**Vロード (ペナント)** を自動で周回代行します。\n"
+            "試合進行・助っ人選択・オーダー調整まで全て自動、"
+            "お客様は結果だけ受け取れます。"
+        ),
+        color=0xFFD700,
+    )
+    embed.add_field(
+        name="💰 料金",
+        value=(
+            "```\n"
+            f"★1〜★8 各1回 日本一    {PRICES['rank']}円\n"
+            f"★M 10周              {PRICES['laps10']*1:>7,}円\n"
+            f"★M 20周              {PRICES['laps10']*2:>7,}円\n"
+            f"★M 30周              {PRICES['laps10']*3:>7,}円\n"
+            f"★M 100周             {PRICES['laps10']*10:>7,}円\n"
+            f"★M 10000周           {PRICES['laps10']*1000:>7,}円\n"
+            "```"
+        ),
+        inline=False)
+    embed.add_field(
+        name="⏱ 速度の目安",
+        value=(
+            "・1 周 = 約 **15 分** (高速設定 / 日本一 28 勝達成まで)\n"
+            "・エナジー使用は注文時の選択 or /エナジー切替 で変更可\n"
+            "・1 セッション 40 試合まで (1 日の上限なし)"
+        ),
+        inline=False)
+    embed.add_field(
+        name="🎁 エナジー使用について",
+        value=(
+            "・**使用あり**: 10 周で約 350 エナジー、高速完了\n"
+            "・**使用なし**: 時間はかかるが安全・エナジー温存"
+        ),
+        inline=False)
+    embed.add_field(
+        name="⚠ 制約事項",
+        value=(
+            "・**引き継ぎコード + パスワード**が必須 (アプリ内で発行)\n"
+            "・**プレイヤー Lv.5 前後** で Vロード解放\n"
+            "・**BAN リスクはお客様負担**\n"
+            "・途中停止可、完了分の返金なし"
+        ),
+        inline=False)
+    embed.add_field(
+        name="📝 ご依頼の流れ",
+        value=(
+            "1️⃣ 下のボタンから商品を選択\n"
+            "2️⃣ 引き継ぎコード (`trans_cd`, 8 文字) + パスワード入力\n"
+            "3️⃣ 自動代行開始、試合ごとの進捗は **DM にリアルタイム配信**\n"
+            "4️⃣ 完了後 DM で最終通知"
+        ),
+        inline=False)
+    embed.set_footer(text="👇 ご依頼はこちらから 👇")
+
+    await interaction.channel.send(embed=embed, view=SalesPanel())
+    await interaction.response.send_message("販売パネルを設置した", ephemeral=True)
+
+
+# (顧客用スラッシュコマンドは廃止 — DM 内のボタンで操作完結)
+
+
+@bot.tree.command(name="新規発行",
+                  description="(管理者) 新規アカウント作成 → 引き継ぎコード/パスワードを DM")
+@app_commands.default_permissions(administrator=True)
+async def psp_create(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    from account_creator import create_full_account
+    await interaction.response.defer(ephemeral=True)
+
+    async with bot.signup_lock:
+        full = await create_full_account()
+
+    if not full.get("ok"):
+        errors = full.get("errors", [])
+        await interaction.followup.send(
+            f"❌ 新規発行失敗\n```\n" + "\n".join(errors)[:1500] + "\n```",
+            ephemeral=True)
+        return
+
+    embed = discord.Embed(title="🆕 新規アカウント発行完了", color=0x00C851)
+    embed.add_field(name="login_id", value=f"`{full['login_id']}`", inline=True)
+    embed.add_field(name="プレイヤー名", value=full["user_name"], inline=True)
+    embed.add_field(name="端末プロファイル", value=full["device_name"], inline=True)
+    embed.add_field(name="🔑 引き継ぎコード (trans_cd)",
+                     value=f"```\n{full['trans_cd']}\n```", inline=False)
+    embed.add_field(name="🔐 引き継ぎパスワード",
+                     value=f"```\n{full['trans_password']}\n```", inline=False)
+    embed.set_footer(text="この情報は絶対に他人に教えないでください")
+    try:
+        await interaction.user.send(embed=embed)
+        dm_note = "引き継ぎ情報を DM に送信"
+    except discord.HTTPException:
+        dm_note = "DM 送信失敗 (DM オフの可能性)"
+
+    await interaction.followup.send(
+        f"✅ 新規発行完了\n"
+        f"login_id = `{full['login_id']}`\n{dm_note}",
+        ephemeral=True)
+
+
+@bot.tree.command(name="エナジー切替",
+                  description="自分の登録アカウントのエナジー回復 使用/不使用を切り替える")
+async def psp_energy_toggle(interaction: discord.Interaction) -> None:
+    accs = bot.store.list(interaction.user.id)
+    if not accs:
+        await interaction.response.send_message(
+            "登録済みアカウントがありません", ephemeral=True)
+        return
+    new_val = not accs[0].use_energy
+    for a in accs:
+        a.use_energy = new_val
+        bot.store.update(a)
+    await interaction.response.send_message(
+        f"⚡ エナジー回復を **{'使用する' if new_val else '使用しない'}** に切り替えました"
+        f" (対象 {len(accs)} アカウント / 次の試合から反映)",
+        ephemeral=True)
+
+
+class PayPayLoginModal(discord.ui.Modal, title="PayPayログイン (運営用)"):
+    phone = discord.ui.TextInput(
+        label="電話番号", placeholder="09012345678", required=True,
+        min_length=10, max_length=15)
+    passcode = discord.ui.TextInput(
+        label="パスワード", required=True, min_length=4, max_length=64)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if pp is None:
+            await interaction.response.send_message(
+                "❌ PayPayライブラリが読み込めていません", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            client = await pp.start_login(self.phone.value.strip(),
+                                          self.passcode.value)
+        except Exception as e:
+            msg = pp.error_message(e) if hasattr(pp, "error_message") else str(e)
+            await interaction.followup.send(f"❌ ログイン1失敗: {msg}", ephemeral=True)
+            return
+        bot.paypay_pending_login[interaction.user.id] = client
+        await interaction.followup.send(
+            "📩 PayPayから SMS でワンタイムリンク (OTL) が届きます。\n"
+            "届いたら、そのURLを `/paypayログイン2` に貼ってください。\n"
+            "-# リンクの有効時間は短めです。届いたらすぐ進めてください。"
+            "Botを再起動するとログイン1からやり直しです。",
+            ephemeral=True)
+
+
+@bot.tree.command(name="paypayログイン1",
+                  description="(管理者) 運営PayPayログイン 第1段階 (電話番号+パスワード)")
+@app_commands.default_permissions(administrator=True)
+async def psp_paypay_login1(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    await interaction.response.send_modal(PayPayLoginModal())
+
+
+@bot.tree.command(name="paypayログイン2",
+                  description="(管理者) 運営PayPayログイン 第2段階 (SMSのOTL URLを貼る)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(otl_url="SMSに届いたワンタイムリンクのURL")
+async def psp_paypay_login2(interaction: discord.Interaction, otl_url: str) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    client = bot.paypay_pending_login.get(interaction.user.id)
+    if client is None or pp is None:
+        await interaction.response.send_message(
+            "❌ 先に /paypayログイン1 を実行してください", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await pp.login_with_otl(client, otl_url.strip())
+    except Exception as e:
+        msg = pp.error_message(e) if hasattr(pp, "error_message") else str(e)
+        await interaction.followup.send(f"❌ ログイン2失敗: {msg}", ephemeral=True)
+        return
+    bot.paypay_pending_login.pop(interaction.user.id, None)
+    await interaction.followup.send(
+        "✅ PayPayログイン完了。以後の注文は「支払い確認後に開始」になります",
+        ephemeral=True)
+
+
+@bot.tree.command(name="paypay状態",
+                  description="(管理者) 運営PayPayのログイン状態と残高を確認")
+@app_commands.default_permissions(administrator=True)
+async def psp_paypay_status(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    if not _paypay_ready():
+        await interaction.response.send_message(
+            "PayPay未ログインです (/paypayログイン1 から設定してください)", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        bal = await pp.get_balance()
+        await interaction.followup.send(f"✅ ログイン済み\n残高情報: `{bal}`", ephemeral=True)
+    except Exception as e:
+        await interaction.followup.send(f"ログイン済み (残高取得は失敗: {e})", ephemeral=True)
+
+
+@bot.tree.command(name="paypayログアウト",
+                  description="(管理者) 運営PayPayからログアウト (保存トークンを削除)")
+@app_commands.default_permissions(administrator=True)
+async def psp_paypay_logout(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    if pp is None:
+        await interaction.response.send_message(
+            "PayPayライブラリが読み込めていないため、この環境ではログアウトできません",
+            ephemeral=True)
+        return
+    if not pp.is_ready():
+        await interaction.response.send_message("ℹ️ PayPayにはログインしていません", ephemeral=True)
+        return
+    pp.clear_record()
+    bot.paypay_pending_login.pop(interaction.user.id, None)
+    await interaction.response.send_message(
+        "✅ PayPayからログアウトしました (保存していたトークンを削除)。\n"
+        "再び使うときは `/paypayログイン1` からやり直してください。\n"
+        "※ ログアウト中は注文時の支払い確認が無効になり、注文は即開始になります",
+        ephemeral=True)
+
+
+@bot.tree.command(name="価格設定",
+                  description="(管理者) Vロードの価格を変更 / 引数なしで現在価格を表示")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(rank_price="★1〜★8 各1回 日本一 の価格 (円)",
+                       laps10_price="★M 10周あたりの価格 (円)")
+async def psp_price(interaction: discord.Interaction,
+                    rank_price: int = None,
+                    laps10_price: int = None) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    changed = []
+    if rank_price is not None:
+        if rank_price < 0:
+            await interaction.response.send_message("価格は0円以上で指定してください", ephemeral=True)
+            return
+        PRICES["rank"] = rank_price
+        changed.append(f"★1〜★8: {rank_price}円")
+    if laps10_price is not None:
+        if laps10_price < 0:
+            await interaction.response.send_message("価格は0円以上で指定してください", ephemeral=True)
+            return
+        PRICES["laps10"] = laps10_price
+        changed.append(f"★M 10周: {laps10_price}円")
+    if changed:
+        _save_prices()
+        msg = "💰 価格を変更しました\n" + "\n".join(changed)
+        msg += "\n※ パネルの表示は /販売パネル の再設置で反映されます (請求額は即反映)"
+    else:
+        msg = (f"💰 現在の価格\n★1〜★8 各1回 日本一: {PRICES['rank']}円\n"
+               f"★M 10周あたり: {PRICES['laps10']}円")
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(name="無料ロール",
+                  description="指定ロールの人を無料・無制限にする設定 (管理者用)")
+@app_commands.describe(role="無料にするロール (省略時は現在の設定を表示)",
+                       off="Trueにすると無料ロールを解除します")
+@app_commands.default_permissions(administrator=True)
+async def psp_free_role(interaction: discord.Interaction,
+                        role: discord.Role = None,
+                        off: bool = False) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    if off:
+        FREE_ROLE["role_id"] = 0
+        _save_free_role()
+        await interaction.response.send_message(
+            "✅ 無料ロールを解除しました（全員通常料金）", ephemeral=True)
+        return
+    if role is not None:
+        FREE_ROLE["role_id"] = int(role.id)
+        _save_free_role()
+        await interaction.response.send_message(
+            f"✅ 無料ロールを {role.mention} に設定しました。"
+            "このロールの人は支払いなしで何度でも注文できます", ephemeral=True)
+        return
+    rid = FREE_ROLE["role_id"]
+    msg = (f"現在の無料ロール: <@&{rid}>" if rid
+           else "無料ロールは未設定です（全員通常料金）")
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@tasks.loop(minutes=10)
+async def daily_reset_loop() -> None:
+    now = time.time()
+    for uid, accs in list(bot.store._data.items()):
+        touched = False
+        for a in accs:
+            if now - a.daily_reset_ts > 24 * 3600:
+                a.daily_count = 0
+                a.daily_reset_ts = now
+                touched = True
+        if touched:
+            bot.store._save()
+
+
+@bot.event
+async def on_ready() -> None:
+    log.info("ready as %s", bot.user)
+    if not daily_reset_loop.is_running():
+        daily_reset_loop.start()
+
+
+def main() -> None:
+    if not TOKEN:
+        print("DISCORD_TOKEN を .env に入れてください (.env.example を参考に)")
+        return
+    bot.run(TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()
