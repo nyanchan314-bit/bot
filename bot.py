@@ -506,8 +506,11 @@ class DMControlView(discord.ui.View):
 
 
 class SalesPanel(discord.ui.View):
+    """販売パネル。顧客向けの商品ボタン + 管理者向けの一括操作ボタン。"""
+
     def __init__(self):
         super().__init__(timeout=None)
+        # 顧客向けボタン
         defs = [
             ("buy_rank",     f"★1〜★8 各1回 日本一 ({PRICES['rank']}円)", discord.ButtonStyle.danger,    self.buy_rank),
             ("buy_m10",      f"★M 10周 ({PRICES['laps10']}円)",            discord.ButtonStyle.primary,   self.buy_m10),
@@ -518,6 +521,16 @@ class SalesPanel(discord.ui.View):
         ]
         for cid, label, style, cb in defs:
             btn = discord.ui.Button(label=label, style=style, custom_id=cid)
+            btn.callback = cb
+            self.add_item(btn)
+        # 管理者向け一括操作ボタン
+        admin_defs = [
+            ("panel_bulk_run",  "⚡ 一括周回",   discord.ButtonStyle.success,   self.bulk_run),
+            ("panel_status",    "📊 状況確認",   discord.ButtonStyle.secondary, self.status_check),
+            ("panel_bulk_stop", "🛑 一括停止",   discord.ButtonStyle.danger,    self.bulk_stop),
+        ]
+        for cid, label, style, cb in admin_defs:
+            btn = discord.ui.Button(label=label, style=style, custom_id=cid, row=1)
             btn.callback = cb
             self.add_item(btn)
 
@@ -538,6 +551,158 @@ class SalesPanel(discord.ui.View):
 
     async def buy_rank_energy(self, interaction: discord.Interaction):
         await interaction.response.send_modal(_build_lap_takeover_modal(1, True, "★1〜★8 エナジー有")())
+
+    # ---- 管理者向け一括操作 ----
+    async def bulk_run(self, interaction: discord.Interaction):
+        if not _is_admin(interaction):
+            await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+            return
+        await _do_bulk_run(interaction, 0)
+
+    async def status_check(self, interaction: discord.Interaction):
+        if not _is_admin(interaction):
+            await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+            return
+        await _do_status(interaction)
+
+    async def bulk_stop(self, interaction: discord.Interaction):
+        if not _is_admin(interaction):
+            await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+            return
+        await _do_bulk_stop(interaction)
+
+
+async def _do_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> None:
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+    started_ids: list[str] = []
+    skipped_ids: list[str] = []
+    failed_ids: list[str] = []
+    for uid, accs in list(bot.store._data.items()):
+        for acc in accs:
+            if 台数 > 0 and len(started_ids) >= 台数:
+                break
+            st = bot.get_status(uid, acc.login_id)
+            if st and st.running:
+                skipped_ids.append(acc.login_id)
+                continue
+            try:
+                laps = acc.target_laps or 1
+                user = interaction.client.get_user(uid) or interaction.user
+                _start_runner(acc, user, laps, "一括")
+                started_ids.append(acc.login_id)
+            except Exception as e:
+                failed_ids.append(f"{acc.login_id} ({e!r})")
+
+    embed = discord.Embed(
+        title="▶ 一括代行 実行結果",
+        color=0x00C851 if started_ids else 0xFFA500,
+    )
+    embed.add_field(name="開始", value=f"{len(started_ids)} 台", inline=True)
+    embed.add_field(name="稼働中スキップ", value=f"{len(skipped_ids)} 台", inline=True)
+    embed.add_field(name="失敗", value=f"{len(failed_ids)} 台", inline=True)
+    if started_ids:
+        embed.add_field(
+            name="開始した login_id",
+            value="```\n" + "\n".join(started_ids[:40])
+                  + ("\n..." if len(started_ids) > 40 else "") + "\n```",
+            inline=False)
+    if skipped_ids:
+        embed.add_field(
+            name="スキップ (既に稼働中)",
+            value="```\n" + "\n".join(skipped_ids[:20])
+                  + ("\n..." if len(skipped_ids) > 20 else "") + "\n```",
+            inline=False)
+    if failed_ids:
+        embed.add_field(
+            name="失敗",
+            value="```\n" + "\n".join(failed_ids[:10]) + "\n```",
+            inline=False)
+    embed.set_footer(text="詳細は 📊 状況確認 で確認できます")
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+async def _do_bulk_stop(interaction: discord.Interaction) -> None:
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+    stopped_ids: list[str] = []
+    for uid, m in bot.statuses.items():
+        for lid, st in m.items():
+            if st.running:
+                st.request_stop("bulk_stop")
+                stopped_ids.append(lid)
+    embed = discord.Embed(
+        title="🛑 一括停止 実行結果",
+        description=f"{len(stopped_ids)} 台に停止要求を送信しました",
+        color=0xFF3B30,
+    )
+    if stopped_ids:
+        embed.add_field(
+            name="停止要求した login_id",
+            value="```\n" + "\n".join(stopped_ids[:40])
+                  + ("\n..." if len(stopped_ids) > 40 else "") + "\n```",
+            inline=False)
+    embed.set_footer(text="実際の停止は現在の試合終了後です")
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+async def _do_status(interaction: discord.Interaction) -> None:
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+    is_admin = _is_admin(interaction)
+    all_entries: list[tuple[int, Account, VroadStatus | None]] = []
+    for uid, accs in bot.store._data.items():
+        if not is_admin and uid != interaction.user.id:
+            continue
+        for acc in accs:
+            st = bot.get_status(uid, acc.login_id)
+            all_entries.append((uid, acc, st))
+
+    if not all_entries:
+        await interaction.followup.send("登録アカウントがありません", ephemeral=True)
+        return
+
+    running = sum(1 for _, _, st in all_entries if st and st.running)
+    stopped = sum(1 for _, _, st in all_entries if st and not st.running)
+    idle = sum(1 for _, _, st in all_entries if st is None)
+
+    embed = discord.Embed(
+        title="📊 状況サマリー",
+        description=(
+            f"登録 **{len(all_entries)}** 台 ／ "
+            f"稼働中 **{running}** ／ 停止 **{stopped}** ／ 未起動 **{idle}**"
+        ),
+        color=0x5865F2,
+    )
+    sorted_entries = sorted(
+        all_entries,
+        key=lambda x: (0 if (x[2] and x[2].running) else 1, x[1].login_id),
+    )
+    lines = []
+    for i, (uid, acc, st) in enumerate(sorted_entries[:25], 1):
+        if st is None:
+            lines.append(f"`{acc.login_id}` ⏸ 未起動 (目標 {acc.target_laps or 1}周)")
+        elif st.running:
+            s = st.stats
+            lines.append(
+                f"`{acc.login_id}` ▶ 稼働中 試合{s.matches_done} "
+                f"(勝{s.matches_won}/負{s.matches_lost}) 周{s.laps_done or 0} "
+                f"スタミナ{s.last_stamina or '-'}"
+            )
+        else:
+            s = st.stats
+            lines.append(
+                f"`{acc.login_id}` ■ 停止 ({s.stopped_reason or '理由不明'}) "
+                f"試合{s.matches_done} 周{s.laps_done or 0}"
+            )
+    if len(sorted_entries) > 25:
+        lines.append(f"…他 {len(sorted_entries) - 25} 台 (省略)")
+    embed.add_field(
+        name="一覧 (稼働中を上位表示 / 最大25件)",
+        value="```\n" + "\n".join(lines)[:3900] + "\n```",
+        inline=False)
+    embed.set_footer(text="個別詳細は各アカウントの DM 進捗確認ボタンで")
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="販売パネル", description="販売パネルを設置 (サーバー管理者向け)")
@@ -601,7 +766,7 @@ async def psp_panel(interaction: discord.Interaction) -> None:
             "4️⃣ 完了後 DM で最終通知"
         ),
         inline=False)
-    embed.set_footer(text="👇 ご依頼はこちらから 👇")
+    embed.set_footer(text="👇 ご依頼はこちらから 👇 (管理者は下段の一括操作ボタンも利用可)")
 
     await interaction.channel.send(embed=embed, view=SalesPanel())
     await interaction.response.send_message("販売パネルを設置した", ephemeral=True)
@@ -775,53 +940,7 @@ async def psp_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> Non
     if not _is_admin(interaction):
         await _send_or_dm(interaction, "❌ 管理者権限が必要です")
         return
-    await interaction.response.defer(ephemeral=True)
-
-    started_ids: list[str] = []
-    skipped_ids: list[str] = []
-    failed_ids: list[str] = []
-    for uid, accs in list(bot.store._data.items()):
-        for acc in accs:
-            if 台数 > 0 and len(started_ids) >= 台数:
-                break
-            st = bot.get_status(uid, acc.login_id)
-            if st and st.running:
-                skipped_ids.append(acc.login_id)
-                continue
-            try:
-                laps = acc.target_laps or 1
-                user = interaction.client.get_user(uid) or interaction.user
-                _start_runner(acc, user, laps, "一括")
-                started_ids.append(acc.login_id)
-            except Exception as e:
-                failed_ids.append(f"{acc.login_id} ({e!r})")
-
-    embed = discord.Embed(
-        title="▶ 一括代行 実行結果",
-        color=0x00C851 if started_ids else 0xFFA500,
-    )
-    embed.add_field(name="開始", value=f"{len(started_ids)} 台", inline=True)
-    embed.add_field(name="稼働中スキップ", value=f"{len(skipped_ids)} 台", inline=True)
-    embed.add_field(name="失敗", value=f"{len(failed_ids)} 台", inline=True)
-    if started_ids:
-        embed.add_field(
-            name="開始した login_id",
-            value="```\n" + "\n".join(started_ids[:40])
-                  + ("\n..." if len(started_ids) > 40 else "") + "\n```",
-            inline=False)
-    if skipped_ids:
-        embed.add_field(
-            name="スキップ (既に稼働中)",
-            value="```\n" + "\n".join(skipped_ids[:20])
-                  + ("\n..." if len(skipped_ids) > 20 else "") + "\n```",
-            inline=False)
-    if failed_ids:
-        embed.add_field(
-            name="失敗",
-            value="```\n" + "\n".join(failed_ids[:10]) + "\n```",
-            inline=False)
-    embed.set_footer(text="詳細は /状況 で確認できます")
-    await interaction.followup.send(embed=embed, ephemeral=True)
+    await _do_bulk_run(interaction, 台数)
 
 
 @bot.tree.command(name="一括停止",
@@ -831,86 +950,13 @@ async def psp_bulk_stop(interaction: discord.Interaction) -> None:
     if not _is_admin(interaction):
         await _send_or_dm(interaction, "❌ 管理者権限が必要です")
         return
-    stopped_ids: list[str] = []
-    for uid, m in bot.statuses.items():
-        for lid, st in m.items():
-            if st.running:
-                st.request_stop("bulk_stop")
-                stopped_ids.append(lid)
-    embed = discord.Embed(
-        title="🛑 一括停止 実行結果",
-        description=f"{len(stopped_ids)} 台に停止要求を送信しました",
-        color=0xFF3B30,
-    )
-    if stopped_ids:
-        embed.add_field(
-            name="停止要求した login_id",
-            value="```\n" + "\n".join(stopped_ids[:40])
-                  + ("\n..." if len(stopped_ids) > 40 else "") + "\n```",
-            inline=False)
-    embed.set_footer(text="実際の停止は現在の試合終了後です")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await _do_bulk_stop(interaction)
 
 
 @bot.tree.command(name="状況",
                   description="登録アカウントと代行の稼働状況を一覧表示")
 async def psp_status(interaction: discord.Interaction) -> None:
-    is_admin = _is_admin(interaction)
-    await interaction.response.defer(ephemeral=True)
-
-    all_entries: list[tuple[int, Account, VroadStatus | None]] = []
-    for uid, accs in bot.store._data.items():
-        if not is_admin and uid != interaction.user.id:
-            continue
-        for acc in accs:
-            st = bot.get_status(uid, acc.login_id)
-            all_entries.append((uid, acc, st))
-
-    if not all_entries:
-        await interaction.followup.send("登録アカウントがありません", ephemeral=True)
-        return
-
-    running = sum(1 for _, _, st in all_entries if st and st.running)
-    stopped = sum(1 for _, _, st in all_entries if st and not st.running)
-    idle = sum(1 for _, _, st in all_entries if st is None)
-
-    embed = discord.Embed(
-        title="📊 状況サマリー",
-        description=(
-            f"登録 **{len(all_entries)}** 台 ／ "
-            f"稼働中 **{running}** ／ 停止 **{stopped}** ／ 未起動 **{idle}**"
-        ),
-        color=0x5865F2,
-    )
-    sorted_entries = sorted(
-        all_entries,
-        key=lambda x: (0 if (x[2] and x[2].running) else 1, x[1].login_id),
-    )
-    lines = []
-    for i, (uid, acc, st) in enumerate(sorted_entries[:25], 1):
-        if st is None:
-            lines.append(f"`{acc.login_id}` ⏸ 未起動 (目標 {acc.target_laps or 1}周)")
-        elif st.running:
-            s = st.stats
-            lines.append(
-                f"`{acc.login_id}` ▶ 稼働中 試合{s.matches_done} "
-                f"(勝{s.matches_won}/負{s.matches_lost}) 周{s.laps_done or 0} "
-                f"スタミナ{s.last_stamina or '-'}"
-            )
-        else:
-            s = st.stats
-            lines.append(
-                f"`{acc.login_id}` ■ 停止 ({s.stopped_reason or '理由不明'}) "
-                f"試合{s.matches_done} 周{s.laps_done or 0}"
-            )
-    if len(sorted_entries) > 25:
-        lines.append(f"…他 {len(sorted_entries) - 25} 台 (省略)")
-    embed.add_field(
-        name="一覧 (稼働中を上位表示 / 最大25件)",
-        value="```\n" + "\n".join(lines)[:3900] + "\n```",
-        inline=False)
-    embed.set_footer(text="個別詳細は各アカウントの DM 進捗確認ボタンで")
-    await interaction.followup.send(embed=embed, ephemeral=True)
+    await _do_status(interaction)
 
 
 @bot.tree.command(name="エナジー切替",
