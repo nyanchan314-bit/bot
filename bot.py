@@ -290,6 +290,65 @@ class PayConfirmView(discord.ui.View):
                 "支払い待ちの注文がありません", ephemeral=True)
 
 
+def _format_progress(st: VroadStatus) -> str:
+    s = st.stats
+    state = "▶ 稼働中" if st.running else "■ 停止"
+    elapsed = int((s.finished_at or time.time()) - s.started_at)
+    return (
+        f"{state} `{st.account.login_id}`\n"
+        f"試合: {s.matches_done} (勝 {s.matches_won} / 負 {s.matches_lost})\n"
+        f"経過: {elapsed}s\n"
+        f"スタミナ: {s.last_stamina} エナジー: {s.last_energy} Vメダル: {s.last_medal}\n"
+        f"停止理由: {s.stopped_reason or '-'}"
+    )
+
+
+async def _send_status_dm(user: discord.abc.Messageable, st: VroadStatus) -> None:
+    try:
+        await user.send(_format_progress(st))
+    except discord.HTTPException:
+        pass
+
+
+def _make_on_event(user: discord.abc.Messageable,
+                   status: VroadStatus,
+                   laps: int,
+                   product_label: str):
+    delivered = {"count": 0}
+
+    async def on_event(kind: str, payload: dict[str, Any]) -> None:
+        if kind in ("vroad_status", "match_done", "long_break", "stamina_wait",
+                    "energy_recovered", "gift_energy_claimed", "relogin",
+                    "rpc_error", "session_break"):
+            await _send_status_dm(user, status)
+        if kind == "vroad_status" and payload.get("rem_cnt") == 0:
+            delivered["count"] += 1
+            try:
+                await user.send(f"🏆 {delivered['count']}/{laps} 周完了")
+            except discord.HTTPException:
+                pass
+            if delivered["count"] >= laps:
+                status.request_stop(f"目標 {laps} 周達成")
+        elif kind == "session_end":
+            try:
+                await user.send(f"✅ `{status.account.login_id}` 代行完了 ({delivered['count']}/{laps})")
+            except discord.HTTPException:
+                pass
+            bot.store.remove(status.account.discord_user_id, status.account.login_id)
+
+    return on_event
+
+
+def _start_runner(acc: Account, user: discord.abc.Messageable,
+                  laps: int, product_label: str) -> VroadStatus:
+    status = VroadStatus(account=acc, store=bot.store)
+    status.on_event = _make_on_event(user, status, laps, product_label)
+    runner = VroadRunner(status)
+    status.task = asyncio.create_task(runner.run(), name=f"run-{acc.login_id}")
+    bot.set_status(acc.discord_user_id, acc.login_id, status)
+    return status
+
+
 async def _run_takeover(interaction: discord.Interaction,
                         inheritance_id: str, password: str,
                         laps: int, use_energy: bool, product_label: str) -> None:
@@ -403,32 +462,7 @@ async def _execute_order(interaction: discord.Interaction,
     except discord.HTTPException:
         pass
 
-    status = VroadStatus(account=acc, store=bot.store)
-    delivered = {"count": 0}
-
-    async def on_event(kind: str, payload: dict[str, Any]) -> None:
-        if kind == "vroad_status" and payload.get("rem_cnt") == 0:
-            delivered["count"] += 1
-            try:
-                await user.send(f"🏆 {delivered['count']}/{laps} 周完了")
-            except discord.HTTPException:
-                pass
-            if delivered["count"] >= laps:
-                status.request_stop(f"目標 {laps} 周達成")
-        elif kind == "session_end":
-            try:
-                await user.send(
-                    f"✅ {product_label} 代行完了\n"
-                    f"周回 {delivered['count']}/{laps}\n"
-                    f"引き継ぎ ID/パスワードはそのまま有効、Bot 側データは削除します。")
-            except discord.HTTPException:
-                pass
-            bot.store.remove(interaction.user.id, acc.login_id)
-
-    status.on_event = on_event
-    runner = VroadRunner(status)
-    status.task = asyncio.create_task(runner.run(), name=f"takeover-{acc.login_id}")
-    bot.set_status(interaction.user.id, acc.login_id, status)
+    _start_runner(acc, user, laps, product_label)
 
     price = _price_for_laps(laps) if product_label.startswith("★M") else PRICES["rank"]
     await interaction.followup.send(
@@ -455,17 +489,7 @@ class DMControlView(discord.ui.View):
         if not st:
             await interaction.response.send_message("履歴がありません", ephemeral=True)
             return
-        s = st.stats
-        elapsed = int((s.finished_at or time.time()) - s.started_at)
-        state = "▶ 稼働中" if st.running else "■ 停止"
-        body = (
-            f"{state}  `{self.login_id}`\n"
-            f"試合: {s.matches_done}  (勝 {s.matches_won} / 負 {s.matches_lost})\n"
-            f"経過: {elapsed}s\n"
-            f"スタミナ: {s.last_stamina}  エナジー: {s.last_energy}  Vメダル: {s.last_medal}\n"
-            f"停止理由: {s.stopped_reason or '-'}"
-        )
-        await interaction.response.send_message(body, ephemeral=False)
+        await interaction.response.send_message(_format_progress(st), ephemeral=False)
 
     @discord.ui.button(label="🛑 代行停止", style=discord.ButtonStyle.danger)
     async def stop_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
@@ -583,9 +607,6 @@ async def psp_panel(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("販売パネルを設置した", ephemeral=True)
 
 
-# ---------------------------------------------------------------------------
-# 新規発行
-# ---------------------------------------------------------------------------
 @bot.tree.command(name="新規発行",
                   description="(管理者) 新規アカウント作成 → 引き継ぎコード/パスワードを DM")
 @app_commands.default_permissions(administrator=True)
@@ -646,9 +667,6 @@ async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
     await interaction.followup.send("\n".join(lines_out)[:1900], ephemeral=True)
 
 
-# ---------------------------------------------------------------------------
-# 一括引き継ぎ登録
-# ---------------------------------------------------------------------------
 def _parse_pairs(text: str) -> list[tuple[str, str]]:
     import re
     out: list[tuple[str, str]] = []
@@ -737,34 +755,7 @@ async def psp_bulk_takeover(interaction: discord.Interaction,
         )
         bot.store.add(acc)
         ok_list.append({"acc": acc, "login_id": res["login_id"]})
-
-        status = VroadStatus(account=acc, store=bot.store)
-        delivered = {"count": 0}
-        user = interaction.user
-
-        async def _on_event(kind: str, payload: dict[str, Any],
-                            _user=user, _laps=周回数, _status=status, _acc=acc,
-                            _delivered=delivered):
-            if kind == "vroad_status" and payload.get("rem_cnt") == 0:
-                _delivered["count"] += 1
-                try:
-                    await _user.send(f"🏆 `{_acc.login_id}` {_delivered['count']}/{_laps} 周完了")
-                except discord.HTTPException:
-                    pass
-                if _delivered["count"] >= _laps:
-                    _status.request_stop(f"目標 {_laps} 周達成")
-            elif kind == "session_end":
-                try:
-                    await _user.send(
-                        f"✅ `{_acc.login_id}` 代行完了 ({_delivered['count']}/{_laps})")
-                except discord.HTTPException:
-                    pass
-                bot.store.remove(_acc.discord_user_id, _acc.login_id)
-
-        status.on_event = _on_event
-        runner = VroadRunner(status)
-        status.task = asyncio.create_task(runner.run(), name=f"takeover-{acc.login_id}")
-        bot.set_status(interaction.user.id, acc.login_id, status)
+        _start_runner(acc, interaction.user, 周回数, "一括")
 
     lines = [f"✅ 一括引き継ぎ: 成功 {len(ok_list)} / 依頼 {len(pairs)} 台"]
     if ok_list:
@@ -776,9 +767,6 @@ async def psp_bulk_takeover(interaction: discord.Interaction,
     await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
-# ---------------------------------------------------------------------------
-# 一括代行 / 一括停止 / 状況確認
-# ---------------------------------------------------------------------------
 @bot.tree.command(name="一括代行",
                   description="(管理者) 登録済みアカウントを一括で代行開始")
 @app_commands.default_permissions(administrator=True)
@@ -803,26 +791,8 @@ async def psp_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> Non
             try:
                 laps = acc.target_laps or 1
                 user = interaction.client.get_user(uid) or interaction.user
-                status = VroadStatus(account=acc, store=bot.store)
-                delivered = {"count": 0}
-                async def _on_event(kind, payload, _user=user, _laps=laps,
-                                    _status=status, _acc=acc, _delivered=delivered):
-                    if kind == "vroad_status" and payload.get("rem_cnt") == 0:
-                        _delivered["count"] += 1
-                        if _delivered["count"] >= _laps:
-                            _status.request_stop(f"目標 {_laps} 周達成")
-                    elif kind == "session_end":
-                        bot.store.remove(_acc.discord_user_id, _acc.login_id)
-                status.on_event = _on_event
-                runner = VroadRunner(status)
-                status.task = asyncio.create_task(runner.run(), name=f"bulk-{acc.login_id}")
-                bot.set_status(uid, acc.login_id, status)
-                # タスクが即死していないかチェック
-                await asyncio.sleep(0)
-                if status.task.done() and status.task.exception():
-                    failed_ids.append(f"{acc.login_id} ({status.task.exception()!r})")
-                else:
-                    started_ids.append(acc.login_id)
+                _start_runner(acc, user, laps, "一括")
+                started_ids.append(acc.login_id)
             except Exception as e:
                 failed_ids.append(f"{acc.login_id} ({e!r})")
 
@@ -885,7 +855,6 @@ async def psp_bulk_stop(interaction: discord.Interaction) -> None:
 @bot.tree.command(name="状況",
                   description="登録アカウントと代行の稼働状況を一覧表示")
 async def psp_status(interaction: discord.Interaction) -> None:
-    """管理者は全アカウント、一般ユーザーは自分の登録分を表示。"""
     is_admin = _is_admin(interaction)
     await interaction.response.defer(ephemeral=True)
 
@@ -913,7 +882,6 @@ async def psp_status(interaction: discord.Interaction) -> None:
         ),
         color=0x5865F2,
     )
-    # 稼働中を優先して上位25件を表示
     sorted_entries = sorted(
         all_entries,
         key=lambda x: (0 if (x[2] and x[2].running) else 1, x[1].login_id),
