@@ -3,20 +3,17 @@ from __future__ import annotations
 
 import logging
 import secrets
-import time
 from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
-import json
 
 from config import APP
 from psp_client import AccountSession, PspApiError
-from device_profiles import pick as pick_profile, DeviceProfile
+from device_profiles import pick as pick_profile
 
 
 def _mk_http(account_key: str):
-    """プロキシ対応の ClientSession と、リクエスト用プロキシ文字列を返す。"""
     import proxy_pool
     proxy = proxy_pool.acquire(account_key)
     connector = proxy_pool.connector_for(proxy)
@@ -67,7 +64,6 @@ async def create_full_account(user_agent: str | None = None,
     """アカウント完全生成: Signup → チュートリアル → Vロード解放 → 引き継ぎPW設定 → trans_cd 取得。"""
     import secrets as _secrets
     device_id = new_device_unique_id()
-    prof = None
     if user_agent is None:
         prof = pick_profile()
         user_agent = prof.user_agent()
@@ -75,7 +71,6 @@ async def create_full_account(user_agent: str | None = None,
             device_name = prof.model
 
     errors: list[str] = []
-    # 1. Signup
     signup = await login_signup(d9_val=d9_val, device_unique_id=device_id,
                                  user_agent=user_agent, device_name=device_name)
     if not signup.ok:
@@ -83,7 +78,6 @@ async def create_full_account(user_agent: str | None = None,
     login_id = signup.login_id
     token = signup.token
 
-    # 2. Authorize でセッション確立
     http, _px, _raw_proxy = _mk_http(device_id)
     async with http:
         sess = AccountSession(
@@ -99,7 +93,6 @@ async def create_full_account(user_agent: str | None = None,
                     "login_id": login_id, "token": token}
         sess.session_key = r.get("session_key", "null")
 
-        # 3. チュートリアル (2026-12-02 実キャプチャのシーケンス準拠)
         tut_steps = [
             ("tutorial.GetTutorialPhase",   {},                       "2"),
             ("tutorial.SetIntro",           {"team_id": team_id},     "2"),
@@ -130,16 +123,37 @@ async def create_full_account(user_agent: str | None = None,
                 errors.append(f"{cmd}: cd={e.error_cd} {e.msg!r}")
         sess.prev_step = ""
 
-        # 4. ★ Vロード解放 (実機フロー: ログイン直後に pennant.GetPennantV2 を叩いて入場)
-        #    ここで叩いておくことで、Vロードが未開放にならず rem_cnt が入る
+        # ★ Vロード解放 (チュートリアル完了直後に GetPennantV2 を叩く)
+        try:
+            await sess.call("menu.GetMatchMenu", {}, raise_on_error=False)
+        except PspApiError as e:
+            log.debug("GetMatchMenu after tutorial: %s", e)
         try:
             pv = await sess.call("pennant.GetPennantV2", {}, raise_on_error=False)
-            if isinstance(pv, dict) and pv.get("statusCode") not in (None, 200):
-                errors.append(f"pennant.GetPennantV2: status={pv.get('statusCode')} raw={pv!r}")
+            if isinstance(pv, dict) and int(pv.get("rem_cnt", 0) or 0) <= 0:
+                # 未開放なら入場シーケンス
+                try:
+                    await sess.call("pennant.AbortPennant", {}, raise_on_error=False)
+                except PspApiError:
+                    pass
+                try:
+                    await sess.call("pennant.ConfirmPennantMatch", {
+                        "difficulty": 1, "team_id": team_id, "pennant_kind": 1,
+                    }, raise_on_error=False)
+                except PspApiError as e:
+                    log.debug("ConfirmPennantMatch on unlock: %s", e)
+                try:
+                    await sess.call("pennant.AbortPennant", {}, raise_on_error=False)
+                except PspApiError:
+                    pass
+                try:
+                    await sess.call("pennant.GetPennantV2", {}, raise_on_error=False)
+                except PspApiError as e:
+                    log.debug("GetPennantV2 after unlock: %s", e)
         except PspApiError as e:
-            errors.append(f"pennant.GetPennantV2: cd={e.error_cd} {e.msg!r}")
+            errors.append(f"pennant.GetPennantV2: {e}")
 
-        # 5. 引き継ぎパスワード設定
+        # 引き継ぎパスワード設定
         trans_password = _secrets.token_urlsafe(12).replace("-", "a").replace("_", "b")[:16]
         try:
             regist_raw = await sess.call("trans.RegistPass", {
@@ -160,7 +174,6 @@ async def create_full_account(user_agent: str | None = None,
         elif isinstance(regist_raw, dict) and regist_raw.get("is_finished") is False:
             errors.append(f"trans.RegistPass not finished: {regist_raw!r}")
 
-        # 6. user.GetUserInfo で trans_cd 取得
         trans_cd = None
         is_set_pw = None
         try:
@@ -196,7 +209,6 @@ async def login_signup(d9_val: str = "error:empty uc.",
                        device_platform_id: int = 2,
                        user_agent: str | None = None,
                        device_name: str | None = None) -> CreateProbeResult:
-    """本物の新規発行 API。login.Signup を叩く。"""
     device_unique_id = device_unique_id or new_device_unique_id()
     if user_agent is None:
         prof = pick_profile()
@@ -228,7 +240,8 @@ async def login_signup(d9_val: str = "error:empty uc.",
         headers = sess._headers("login.Signup")
         headers["previous-step"] = "2"
         try:
-            async with http.post(APP.endpoint, headers=headers, data=body, proxy=_raw_proxy if _px else None,
+            async with http.post(APP.endpoint, headers=headers, data=body,
+                                 proxy=_raw_proxy if _px else None,
                                  timeout=aiohttp.ClientTimeout(total=30)) as r:
                 raw = await r.read()
                 text = raw.decode("utf-8", errors="replace")
@@ -262,7 +275,6 @@ async def try_login_authorize_newdevice(d9_val: str = "a5ee7d",
                                          device_unique_id: str | None = None,
                                          token_variants: list[str] | None = None
                                         ) -> list[CreateProbeResult]:
-    """新規 device_unique_id + 各種 token 変種で login.Authorize を叩く探査用。"""
     device_unique_id = device_unique_id or new_device_unique_id()
     if token_variants is None:
         token_variants = ["", "0" * 64, "init", "new", secrets.token_urlsafe(48)]
@@ -314,7 +326,6 @@ async def try_login_authorize_newdevice(d9_val: str = "a5ee7d",
 
 async def probe_create_commands(d9_val: str = "a5ee7d",
                                 device_unique_id: str | None = None) -> list[CreateProbeResult]:
-    """候補 command_name を順に叩いて、新規発行っぽいレスポンスを探す。"""
     device_unique_id = device_unique_id or new_device_unique_id()
     out: list[CreateProbeResult] = []
     http, _px, _raw_proxy = _mk_http(device_unique_id)
