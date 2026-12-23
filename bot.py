@@ -76,9 +76,6 @@ class VroadBot(commands.Bot):
 bot = VroadBot()
 
 
-# ---------------------------------------------------------------------------
-# Embed 安全ヘルパー (1024文字制限回避)
-# ---------------------------------------------------------------------------
 def _truncate_field(text: str, limit: int = 1000) -> str:
     if len(text) <= limit:
         return text
@@ -595,7 +592,6 @@ async def _do_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> Non
                 user = interaction.client.get_user(uid) or interaction.user
                 _start_runner(acc, user, laps, "一括")
                 started_ids.append(acc.login_id)
-                # 401競合緩和: 起動を少しずつずらす
                 await asyncio.sleep(0.15)
             except Exception as e:
                 failed_ids.append(f"{acc.login_id} ({e!r})")
@@ -694,11 +690,12 @@ async def _do_status(interaction: discord.Interaction) -> None:
 
 
 async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
-    """1アカウントの Vロード解放を試みる。"""
+    """1アカウントの Vロード解放を試みる。401時は再ログインして最大3回リトライ。"""
     from psp_client import PspClient, PspApiError
     import proxy_pool
     proxy = proxy_pool.acquire(acc.login_id)
-    try:
+
+    async def _attempt() -> tuple[bool, str]:
         async with PspClient(
             proxy=proxy,
             login_id=acc.login_id,
@@ -708,6 +705,8 @@ async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
             user_agent=acc.user_agent,
         ) as c:
             await c.login()
+            await asyncio.sleep(0.5)
+
             try:
                 await c.complete_tutorial(user_name="プロスピA", team_id=acc.team_id or 12)
             except PspApiError as e:
@@ -720,6 +719,8 @@ async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
             try:
                 pv = await c.get_pennant_v2()
             except PspApiError as e:
+                if e.status_code == 401:
+                    return False, "__RETRY__"
                 return False, f"GetPennantV2: {e}"
             rem = int(pv.get("rem_cnt", 0) or 0)
             if rem > 0:
@@ -744,13 +745,27 @@ async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
             try:
                 pv2 = await c.get_pennant_v2()
             except PspApiError as e:
+                if e.status_code == 401:
+                    return False, "__RETRY__"
                 return False, f"GetPennantV2(2): {e}"
             rem2 = int(pv2.get("rem_cnt", 0) or 0)
             if rem2 > 0:
                 return True, f"解放成功 (rem_cnt={rem2})"
             return False, "解放シーケンス後も rem_cnt=0"
-    except Exception as e:
-        return False, f"例外: {e!r}"
+
+    for attempt in range(3):
+        try:
+            ok, msg = await _attempt()
+            if msg == "__RETRY__":
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            return ok, msg
+        except Exception as e:
+            if attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            return False, f"例外: {e!r}"
+    return False, "401 (再ログイン3回失敗)"
 
 
 @bot.tree.command(name="vロード解放",
@@ -774,7 +789,14 @@ async def psp_unlock_vroad(interaction: discord.Interaction, 台数: int = 0) ->
         await interaction.followup.send("登録アカウントがありません", ephemeral=True)
         return
 
-    results = await asyncio.gather(*[_unlock_vroad_one(a) for a in targets],
+    sem = asyncio.Semaphore(10)
+
+    async def _guarded(acc: Account):
+        async with sem:
+            await asyncio.sleep(0.3)
+            return await _unlock_vroad_one(acc)
+
+    results = await asyncio.gather(*[_guarded(a) for a in targets],
                                    return_exceptions=True)
     ok_list: list[str] = []
     ng_list: list[str] = []
