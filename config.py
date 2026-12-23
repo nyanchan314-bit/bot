@@ -86,6 +86,14 @@ class RunnerConfig:
     min_rpc_gap: float = 0.2
     max_rpc_gap: float = 0.5
 
+    # ---- 並列実行の上限 ----
+    # /新規発行 で同時に作成できる最大台数（プロキシ数×MAX_PER_PROXY を目安）
+    max_concurrent_signup: int = 5
+    # 引き継ぎ登録の同時実行数上限
+    max_concurrent_takeover: int = 5
+    # 同時稼働できる代行アカウント数の全体上限（0 = 無制限）
+    max_concurrent_runs: int = 0
+
 
 RUNNER = RunnerConfig()
 APP = AppConfig()
