@@ -336,7 +336,6 @@ async def _run_takeover(interaction: discord.Interaction,
 async def _execute_order(interaction: discord.Interaction,
                          inheritance_id: str, password: str,
                          laps: int, use_energy: bool, product_label: str) -> None:
-    """1アカウントの引き継ぎ登録〜代行開始。"""
     from psp_client import PspClient, PspApiError
     from device_profiles import pick as pick_profile
     from account_creator import new_device_unique_id
@@ -585,7 +584,7 @@ async def psp_panel(interaction: discord.Interaction) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 新規発行 (最大50台並列 + DMは trans_cd とパスワードのみのファイル)
+# 新規発行
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="新規発行",
                   description="(管理者) 新規アカウント作成 → 引き継ぎコード/パスワードを DM")
@@ -623,7 +622,6 @@ async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
         ok_list.append(r)
 
     if ok_list:
-        # ★ DMに送るのは 引き継ぎコード(trans_cd) と 引き継ぎパスワード だけ
         lines = []
         for full in ok_list:
             lines.append(f"{full.get('trans_cd', '-')} : {full.get('trans_password', '-')}")
@@ -649,10 +647,9 @@ async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 一括引き継ぎ登録 (1コマンドで複数垢を登録 → そのまま代行開始)
+# 一括引き継ぎ登録
 # ---------------------------------------------------------------------------
 def _parse_pairs(text: str) -> list[tuple[str, str]]:
-    """`trans_cd:password` 形式 (カンマ/改行区切り) をパースする。"""
     import re
     out: list[tuple[str, str]] = []
     for raw in re.split(r"[\n,]+", text.strip()):
@@ -779,6 +776,9 @@ async def psp_bulk_takeover(interaction: discord.Interaction,
     await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
 
 
+# ---------------------------------------------------------------------------
+# 一括代行 / 一括停止 / 状況確認
+# ---------------------------------------------------------------------------
 @bot.tree.command(name="一括代行",
                   description="(管理者) 登録済みアカウントを一括で代行開始")
 @app_commands.default_permissions(administrator=True)
@@ -789,37 +789,69 @@ async def psp_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> Non
         return
     await interaction.response.defer(ephemeral=True)
 
-    started = 0
-    skipped = 0
+    started_ids: list[str] = []
+    skipped_ids: list[str] = []
+    failed_ids: list[str] = []
     for uid, accs in list(bot.store._data.items()):
         for acc in accs:
-            if 台数 > 0 and started >= 台数:
+            if 台数 > 0 and len(started_ids) >= 台数:
                 break
             st = bot.get_status(uid, acc.login_id)
             if st and st.running:
-                skipped += 1
+                skipped_ids.append(acc.login_id)
                 continue
-            laps = acc.target_laps or 1
-            user = interaction.client.get_user(uid) or interaction.user
-            status = VroadStatus(account=acc, store=bot.store)
-            delivered = {"count": 0}
-            async def _on_event(kind, payload, _user=user, _laps=laps,
-                                _status=status, _acc=acc, _delivered=delivered):
-                if kind == "vroad_status" and payload.get("rem_cnt") == 0:
-                    _delivered["count"] += 1
-                    if _delivered["count"] >= _laps:
-                        _status.request_stop(f"目標 {_laps} 周達成")
-                elif kind == "session_end":
-                    bot.store.remove(_acc.discord_user_id, _acc.login_id)
-            status.on_event = _on_event
-            runner = VroadRunner(status)
-            status.task = asyncio.create_task(runner.run(), name=f"bulk-{acc.login_id}")
-            bot.set_status(uid, acc.login_id, status)
-            started += 1
+            try:
+                laps = acc.target_laps or 1
+                user = interaction.client.get_user(uid) or interaction.user
+                status = VroadStatus(account=acc, store=bot.store)
+                delivered = {"count": 0}
+                async def _on_event(kind, payload, _user=user, _laps=laps,
+                                    _status=status, _acc=acc, _delivered=delivered):
+                    if kind == "vroad_status" and payload.get("rem_cnt") == 0:
+                        _delivered["count"] += 1
+                        if _delivered["count"] >= _laps:
+                            _status.request_stop(f"目標 {_laps} 周達成")
+                    elif kind == "session_end":
+                        bot.store.remove(_acc.discord_user_id, _acc.login_id)
+                status.on_event = _on_event
+                runner = VroadRunner(status)
+                status.task = asyncio.create_task(runner.run(), name=f"bulk-{acc.login_id}")
+                bot.set_status(uid, acc.login_id, status)
+                # タスクが即死していないかチェック
+                await asyncio.sleep(0)
+                if status.task.done() and status.task.exception():
+                    failed_ids.append(f"{acc.login_id} ({status.task.exception()!r})")
+                else:
+                    started_ids.append(acc.login_id)
+            except Exception as e:
+                failed_ids.append(f"{acc.login_id} ({e!r})")
 
-    await interaction.followup.send(
-        f"▶ 一括代行開始: {started} 台 / 稼働中スキップ {skipped} 台",
-        ephemeral=True)
+    embed = discord.Embed(
+        title="▶ 一括代行 実行結果",
+        color=0x00C851 if started_ids else 0xFFA500,
+    )
+    embed.add_field(name="開始", value=f"{len(started_ids)} 台", inline=True)
+    embed.add_field(name="稼働中スキップ", value=f"{len(skipped_ids)} 台", inline=True)
+    embed.add_field(name="失敗", value=f"{len(failed_ids)} 台", inline=True)
+    if started_ids:
+        embed.add_field(
+            name="開始した login_id",
+            value="```\n" + "\n".join(started_ids[:40])
+                  + ("\n..." if len(started_ids) > 40 else "") + "\n```",
+            inline=False)
+    if skipped_ids:
+        embed.add_field(
+            name="スキップ (既に稼働中)",
+            value="```\n" + "\n".join(skipped_ids[:20])
+                  + ("\n..." if len(skipped_ids) > 20 else "") + "\n```",
+            inline=False)
+    if failed_ids:
+        embed.add_field(
+            name="失敗",
+            value="```\n" + "\n".join(failed_ids[:10]) + "\n```",
+            inline=False)
+    embed.set_footer(text="詳細は /状況 で確認できます")
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="一括停止",
@@ -829,14 +861,88 @@ async def psp_bulk_stop(interaction: discord.Interaction) -> None:
     if not _is_admin(interaction):
         await _send_or_dm(interaction, "❌ 管理者権限が必要です")
         return
-    count = 0
+    stopped_ids: list[str] = []
     for uid, m in bot.statuses.items():
         for lid, st in m.items():
             if st.running:
                 st.request_stop("bulk_stop")
-                count += 1
-    await interaction.response.send_message(
-        f"🛑 一括停止要求: {count} 台", ephemeral=True)
+                stopped_ids.append(lid)
+    embed = discord.Embed(
+        title="🛑 一括停止 実行結果",
+        description=f"{len(stopped_ids)} 台に停止要求を送信しました",
+        color=0xFF3B30,
+    )
+    if stopped_ids:
+        embed.add_field(
+            name="停止要求した login_id",
+            value="```\n" + "\n".join(stopped_ids[:40])
+                  + ("\n..." if len(stopped_ids) > 40 else "") + "\n```",
+            inline=False)
+    embed.set_footer(text="実際の停止は現在の試合終了後です")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="状況",
+                  description="登録アカウントと代行の稼働状況を一覧表示")
+async def psp_status(interaction: discord.Interaction) -> None:
+    """管理者は全アカウント、一般ユーザーは自分の登録分を表示。"""
+    is_admin = _is_admin(interaction)
+    await interaction.response.defer(ephemeral=True)
+
+    all_entries: list[tuple[int, Account, VroadStatus | None]] = []
+    for uid, accs in bot.store._data.items():
+        if not is_admin and uid != interaction.user.id:
+            continue
+        for acc in accs:
+            st = bot.get_status(uid, acc.login_id)
+            all_entries.append((uid, acc, st))
+
+    if not all_entries:
+        await interaction.followup.send("登録アカウントがありません", ephemeral=True)
+        return
+
+    running = sum(1 for _, _, st in all_entries if st and st.running)
+    stopped = sum(1 for _, _, st in all_entries if st and not st.running)
+    idle = sum(1 for _, _, st in all_entries if st is None)
+
+    embed = discord.Embed(
+        title="📊 状況サマリー",
+        description=(
+            f"登録 **{len(all_entries)}** 台 ／ "
+            f"稼働中 **{running}** ／ 停止 **{stopped}** ／ 未起動 **{idle}**"
+        ),
+        color=0x5865F2,
+    )
+    # 稼働中を優先して上位25件を表示
+    sorted_entries = sorted(
+        all_entries,
+        key=lambda x: (0 if (x[2] and x[2].running) else 1, x[1].login_id),
+    )
+    lines = []
+    for i, (uid, acc, st) in enumerate(sorted_entries[:25], 1):
+        if st is None:
+            lines.append(f"`{acc.login_id}` ⏸ 未起動 (目標 {acc.target_laps or 1}周)")
+        elif st.running:
+            s = st.stats
+            lines.append(
+                f"`{acc.login_id}` ▶ 稼働中 試合{s.matches_done} "
+                f"(勝{s.matches_won}/負{s.matches_lost}) 周{s.laps_done or 0} "
+                f"スタミナ{s.last_stamina or '-'}"
+            )
+        else:
+            s = st.stats
+            lines.append(
+                f"`{acc.login_id}` ■ 停止 ({s.stopped_reason or '理由不明'}) "
+                f"試合{s.matches_done} 周{s.laps_done or 0}"
+            )
+    if len(sorted_entries) > 25:
+        lines.append(f"…他 {len(sorted_entries) - 25} 台 (省略)")
+    embed.add_field(
+        name="一覧 (稼働中を上位表示 / 最大25件)",
+        value="```\n" + "\n".join(lines)[:3900] + "\n```",
+        inline=False)
+    embed.set_footer(text="個別詳細は各アカウントの DM 進捗確認ボタンで")
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="エナジー切替",
