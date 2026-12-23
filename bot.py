@@ -1,17 +1,4 @@
-"""プロスピA Vロード 自動代行 Discord Bot — 販売用最小構成
-
-スラッシュコマンド (管理者のみ):
-    /販売パネル     販売パネルを設置
-    /新規発行       新規アカウント作成 → 引き継ぎ情報を DM (複数台並列可)
-    /エナジー切替   エナジー回復の使用/不使用切替
-    /価格設定       価格変更
-    /無料ロール     無料ロール設定
-    /paypayログイン1, /paypayログイン2, /paypay状態, /paypayログアウト
-
-顧客は一切スラッシュコマンドを使いません。
-販売パネルのボタン → 引き継ぎ入力 → 自動代行開始 → DM に進捗配信。
-停止・状況確認も DM 内のボタンだけで完結します。
-"""
+"""プロスピA Vロード 自動代行 Discord Bot — 販売用最小構成"""
 from __future__ import annotations
 
 import asyncio
@@ -46,7 +33,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("vroad_bot")
 
-
 intents = discord.Intents.default()
 intents.message_content = False
 
@@ -56,7 +42,6 @@ class VroadBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.store = AccountStore()
         self.statuses: dict[int, dict[str, VroadStatus]] = {}
-        # 並列実行用セマフォ (同時実行数制限)
         self.signup_sem = asyncio.Semaphore(max(1, RUNNER.max_concurrent_signup))
         self.takeover_sem = asyncio.Semaphore(max(1, RUNNER.max_concurrent_takeover))
         self.paypay_pending_login: dict[int, Any] = {}
@@ -81,7 +66,6 @@ class VroadBot(commands.Bot):
             guild = discord.Object(id=DISCORD_GUILD_ID)
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
-            # 過去のグローバル登録が残っているとコマンドが二重表示されるため掃除
             self.tree.clear_commands(guild=None)
             await self.tree.sync()
         else:
@@ -104,8 +88,6 @@ async def _send_or_dm(interaction: discord.Interaction, content: str,
 
 
 def _is_admin(interaction: discord.Interaction) -> bool:
-    """管理者権限 (サーバー所有者 or Administrator 権限) 持ちか判定。
-    default_permissions だけではオーバーライドされるケースがあるので関数内で再チェック。"""
     if interaction.guild is None:
         return False
     perms = getattr(interaction.user, "guild_permissions", None)
@@ -114,7 +96,6 @@ def _is_admin(interaction: discord.Interaction) -> bool:
     return perms.administrator
 
 
-# 価格 (/価格設定 コマンドで変更可。data/prices.json に保存される)
 PRICES: dict[str, int] = {"rank": 250, "laps10": 550}
 _PRICES_FILE = DATA_DIR / "prices.json"
 
@@ -138,7 +119,6 @@ def _save_prices() -> None:
 
 _load_prices()
 
-# 無料ロール (指定ロールの人は支払いなし・無制限。data/free_role.json に保存)
 FREE_ROLE: dict[str, int] = {"role_id": 0}
 _FREE_ROLE_FILE = DATA_DIR / "free_role.json"
 
@@ -162,7 +142,6 @@ _load_free_role()
 
 
 def _is_free_user(user) -> bool:
-    """無料ロールが付いたユーザーか"""
     rid = FREE_ROLE["role_id"]
     if not rid:
         return False
@@ -215,12 +194,9 @@ def _build_lap_takeover_modal(default_laps: int, use_energy: bool,
     return LapTakeover
 
 
-# ---------------------------------------------------------------------------
-# PayPay 連携 (運営アカウントで請求リンク発行 → 取引番号で支払い確認)
-# ---------------------------------------------------------------------------
 try:
     import paypay_client as pp
-except Exception:  # ライブラリ不足でも Bot 自体は動かす
+except Exception:
     pp = None  # type: ignore
 
 _USED_ORDERS_FILE = DATA_DIR / "used_orders.json"
@@ -292,8 +268,6 @@ class PayOrderModal(discord.ui.Modal, title="支払い確認 (取引番号の入
 
 
 class PayConfirmView(discord.ui.View):
-    """支払い確認ビュー (押した本人の支払い待ち注文が対象)。"""
-
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -319,7 +293,6 @@ class PayConfirmView(discord.ui.View):
 async def _run_takeover(interaction: discord.Interaction,
                         inheritance_id: str, password: str,
                         laps: int, use_energy: bool, product_label: str) -> None:
-    """注文の入口。PayPay が使える場合は支払い確認後に _execute_order へ。"""
     price = _price_for_laps(laps) if product_label.startswith("★M") else PRICES["rank"]
     if not _paypay_ready() or price <= 0 or _is_free_user(interaction.user):
         await _execute_order(interaction, inheritance_id, password,
@@ -363,11 +336,10 @@ async def _run_takeover(interaction: discord.Interaction,
 async def _execute_order(interaction: discord.Interaction,
                          inheritance_id: str, password: str,
                          laps: int, use_energy: bool, product_label: str) -> None:
+    """1アカウントの引き継ぎ登録〜代行開始。"""
     from psp_client import PspClient, PspApiError
     from device_profiles import pick as pick_profile
     from account_creator import new_device_unique_id
-
-    await interaction.response.defer(ephemeral=True)
 
     prof = pick_profile()
     device_id = new_device_unique_id()
@@ -468,14 +440,10 @@ async def _execute_order(interaction: discord.Interaction,
 
 
 class DMControlView(discord.ui.View):
-    """顧客の DM に添付するコントロールボタン (状況/停止)。
-    custom_id に login_id を埋めて誰の代行かを識別。"""
-
     def __init__(self, uid: int, login_id: str):
         super().__init__(timeout=None)
         self.uid = uid
         self.login_id = login_id
-        # 動的 custom_id を 2 ボタンに割り当て
         self.children[0].custom_id = f"ctrl_status_{uid}_{login_id}"
         self.children[1].custom_id = f"ctrl_stop_{uid}_{login_id}"
 
@@ -515,9 +483,6 @@ class DMControlView(discord.ui.View):
 
 
 class SalesPanel(discord.ui.View):
-    """販売パネル。ボタンラベルの価格は生成時点の PRICES を使う
-    (価格変更後は /販売パネル を再設置すると新しい表示になる)。"""
-
     def __init__(self):
         super().__init__(timeout=None)
         defs = [
@@ -534,32 +499,25 @@ class SalesPanel(discord.ui.View):
             self.add_item(btn)
 
     async def buy_rank(self, interaction: discord.Interaction):
-        Modal = _build_lap_takeover_modal(1, False, "★1〜★8 各1回")
-        await interaction.response.send_modal(Modal())
+        await interaction.response.send_modal(_build_lap_takeover_modal(1, False, "★1〜★8 各1回")())
 
     async def buy_m10(self, interaction: discord.Interaction):
-        Modal = _build_lap_takeover_modal(10, False, "★M 10周")
-        await interaction.response.send_modal(Modal())
+        await interaction.response.send_modal(_build_lap_takeover_modal(10, False, "★M 10周")())
 
     async def buy_m20(self, interaction: discord.Interaction):
-        Modal = _build_lap_takeover_modal(20, False, "★M 20周")
-        await interaction.response.send_modal(Modal())
+        await interaction.response.send_modal(_build_lap_takeover_modal(20, False, "★M 20周")())
 
     async def buy_m30(self, interaction: discord.Interaction):
-        Modal = _build_lap_takeover_modal(30, False, "★M 30周")
-        await interaction.response.send_modal(Modal())
+        await interaction.response.send_modal(_build_lap_takeover_modal(30, False, "★M 30周")())
 
     async def buy_mcustom(self, interaction: discord.Interaction):
-        Modal = _build_lap_takeover_modal(10, False, "★M カスタム")
-        await interaction.response.send_modal(Modal())
+        await interaction.response.send_modal(_build_lap_takeover_modal(10, False, "★M カスタム")())
 
     async def buy_rank_energy(self, interaction: discord.Interaction):
-        Modal = _build_lap_takeover_modal(1, True, "★1〜★8 エナジー有")
-        await interaction.response.send_modal(Modal())
+        await interaction.response.send_modal(_build_lap_takeover_modal(1, True, "★1〜★8 エナジー有")())
 
 
-@bot.tree.command(name="販売パネル",
-                  description="販売パネルを設置 (サーバー管理者向け)")
+@bot.tree.command(name="販売パネル", description="販売パネルを設置 (サーバー管理者向け)")
 @app_commands.default_permissions(administrator=True)
 async def psp_panel(interaction: discord.Interaction) -> None:
     if not _is_admin(interaction):
@@ -626,9 +584,9 @@ async def psp_panel(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("販売パネルを設置した", ephemeral=True)
 
 
-# (顧客用スラッシュコマンドは廃止 — DM 内のボタンで操作完結)
-
-
+# ---------------------------------------------------------------------------
+# 新規発行 (複数台並列 + DMは trans_cd とパスワードのみのファイル)
+# ---------------------------------------------------------------------------
 @bot.tree.command(name="新規発行",
                   description="(管理者) 新規アカウント作成 → 引き継ぎコード/パスワードを DM")
 @app_commands.default_permissions(administrator=True)
@@ -664,26 +622,17 @@ async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
             continue
         ok_list.append(r)
 
-    # 成功分は1つのテキストファイルにまとめてDM添付する
     if ok_list:
+        # ★ DMに送るのは 引き継ぎコード(trans_cd) と 引き継ぎパスワード だけ
         lines = []
-        for idx, full in enumerate(ok_list, 1):
-            lines.append(f"===== #{idx} =====")
-            lines.append(f"login_id          : {full.get('login_id', '-')}")
-            lines.append(f"player_name       : {full.get('user_name', '-')}")
-            lines.append(f"device_name       : {full.get('device_name', '-')}")
-            lines.append(f"device_unique_id  : {full.get('device_unique_id', '-')}")
-            lines.append(f"user_agent        : {full.get('user_agent', '-')}")
-            lines.append(f"trans_cd          : {full.get('trans_cd', '-')}")
-            lines.append(f"trans_password    : {full.get('trans_password', '-')}")
-            lines.append("")
-        txt = "\n".join(lines)
-        filename = f"new_accounts_{int(time.time())}.txt"
-        file = discord.File(
-            fp=io.BytesIO(txt.encode("utf-8")), filename=filename)
+        for full in ok_list:
+            lines.append(f"{full.get('trans_cd', '-')} : {full.get('trans_password', '-')}")
+        txt = "\n".join(lines) + "\n"
+        filename = f"accounts_{int(time.time())}.txt"
+        file = discord.File(fp=io.BytesIO(txt.encode("utf-8")), filename=filename)
         try:
             await interaction.user.send(
-                content=f"🆕 新規アカウント発行完了: 成功 {len(ok_list)} 台",
+                content=f"🆕 新規発行完了: 成功 {len(ok_list)} 台",
                 file=file)
             dm_note = f"成功 {len(ok_list)} 件を {filename} にまとめて DM 送信"
         except discord.HTTPException as e:
@@ -697,6 +646,197 @@ async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
         lines_out.extend(f"  {x}" for x in ng_list[:10])
     lines_out.append(dm_note)
     await interaction.followup.send("\n".join(lines_out)[:1900], ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# 一括引き継ぎ登録 (1コマンドで複数垢を登録 → そのまま代行開始)
+# ---------------------------------------------------------------------------
+def _parse_pairs(text: str) -> list[tuple[str, str]]:
+    """`trans_cd:password` 形式 (カンマ/改行区切り) をパースする。"""
+    import re
+    out: list[tuple[str, str]] = []
+    for raw in re.split(r"[\n,]+", text.strip()):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if ":" in raw:
+            cd, pw = raw.split(":", 1)
+        elif "," in raw:
+            cd, pw = raw.split(",", 1)
+        else:
+            continue
+        cd, pw = cd.strip(), pw.strip()
+        if cd and pw:
+            out.append((cd, pw))
+    return out
+
+
+@bot.tree.command(name="一括引き継ぎ",
+                  description="(管理者) trans_cd:パスワード を複数まとめて登録し一括代行開始")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    リスト="1行 or カンマ区切りで `trans_cd:パスワード` を並べる",
+    周回数="各アカウントの目標周回 (既定 1)",
+    エナジー="エナジー回復を使うか",
+)
+async def psp_bulk_takeover(interaction: discord.Interaction,
+                            リスト: str,
+                            周回数: int = 1,
+                            エナジー: bool = False) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    pairs = _parse_pairs(リスト)
+    if not pairs:
+        await interaction.response.send_message(
+            "❌ 形式が不正です。`trans_cd:パスワード` を1行ずつ並べてください", ephemeral=True)
+        return
+
+    max_n = max(1, int(RUNNER.max_concurrent_takeover))
+    pairs = pairs[:max_n]
+
+    await interaction.response.defer(ephemeral=True)
+
+    from psp_client import PspClient, PspApiError
+    from device_profiles import pick as pick_profile
+    from account_creator import new_device_unique_id
+
+    ok_list: list[dict[str, Any]] = []
+    ng_list: list[str] = []
+
+    async def _one(cd: str, pw: str):
+        prof = pick_profile()
+        device_id = new_device_unique_id()
+        async with PspClient(login_id="", token="", device_unique_id=device_id,
+                             d9_val="error:empty uc.", user_agent=prof.user_agent()) as c:
+            try:
+                await c.get_system_info()
+            except PspApiError:
+                pass
+            async with bot.takeover_sem:
+                res = await c.takeover_by_password(cd, pw)
+        return res, prof, device_id
+
+    results = await asyncio.gather(
+        *[_one(cd, pw) for cd, pw in pairs], return_exceptions=True)
+
+    for i, item in enumerate(results, 1):
+        if isinstance(item, Exception):
+            ng_list.append(f"#{i}: 例外 {item!r}")
+            continue
+        res, prof, device_id = item
+        if not res.get("ok"):
+            ng_list.append(f"#{i}: {res.get('step', '?')} / " + " / ".join(res.get("errors", []))[:200])
+            continue
+
+        acc = Account(
+            discord_user_id=interaction.user.id,
+            login_id=res["login_id"], token=res["token"],
+            device_unique_id=device_id,
+            user_agent=prof.user_agent(), device_name=prof.model,
+            note=f"一括 {周回数}周 / エナジー{'有' if エナジー else '無'}",
+            use_energy=エナジー,
+            target_laps=周回数,
+        )
+        bot.store.add(acc)
+        ok_list.append({"acc": acc, "login_id": res["login_id"]})
+
+        status = VroadStatus(account=acc, store=bot.store)
+        delivered = {"count": 0}
+        user = interaction.user
+
+        async def _on_event(kind: str, payload: dict[str, Any],
+                            _user=user, _laps=周回数, _status=status, _acc=acc,
+                            _delivered=delivered):
+            if kind == "vroad_status" and payload.get("rem_cnt") == 0:
+                _delivered["count"] += 1
+                try:
+                    await _user.send(f"🏆 `{_acc.login_id}` {_delivered['count']}/{_laps} 周完了")
+                except discord.HTTPException:
+                    pass
+                if _delivered["count"] >= _laps:
+                    _status.request_stop(f"目標 {_laps} 周達成")
+            elif kind == "session_end":
+                try:
+                    await _user.send(
+                        f"✅ `{_acc.login_id}` 代行完了 ({_delivered['count']}/{_laps})")
+                except discord.HTTPException:
+                    pass
+                bot.store.remove(_acc.discord_user_id, _acc.login_id)
+
+        status.on_event = _on_event
+        runner = VroadRunner(status)
+        status.task = asyncio.create_task(runner.run(), name=f"takeover-{acc.login_id}")
+        bot.set_status(interaction.user.id, acc.login_id, status)
+
+    lines = [f"✅ 一括引き継ぎ: 成功 {len(ok_list)} / 依頼 {len(pairs)} 台"]
+    if ok_list:
+        lines.append("開始: " + ", ".join(x["login_id"] for x in ok_list[:15])
+                     + (" ..." if len(ok_list) > 15 else ""))
+    if ng_list:
+        lines.append("❌ 失敗:")
+        lines.extend(f"  {x}" for x in ng_list[:10])
+    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+
+@bot.tree.command(name="一括代行",
+                  description="(管理者) 登録済みアカウントを一括で代行開始")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(台数="開始する台数 (0=登録済み全部)")
+async def psp_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    started = 0
+    skipped = 0
+    for uid, accs in list(bot.store._data.items()):
+        for acc in accs:
+            if 台数 > 0 and started >= 台数:
+                break
+            st = bot.get_status(uid, acc.login_id)
+            if st and st.running:
+                skipped += 1
+                continue
+            laps = acc.target_laps or 1
+            user = interaction.client.get_user(uid) or interaction.user
+            status = VroadStatus(account=acc, store=bot.store)
+            delivered = {"count": 0}
+            async def _on_event(kind, payload, _user=user, _laps=laps,
+                                _status=status, _acc=acc, _delivered=delivered):
+                if kind == "vroad_status" and payload.get("rem_cnt") == 0:
+                    _delivered["count"] += 1
+                    if _delivered["count"] >= _laps:
+                        _status.request_stop(f"目標 {_laps} 周達成")
+                elif kind == "session_end":
+                    bot.store.remove(_acc.discord_user_id, _acc.login_id)
+            status.on_event = _on_event
+            runner = VroadRunner(status)
+            status.task = asyncio.create_task(runner.run(), name=f"bulk-{acc.login_id}")
+            bot.set_status(uid, acc.login_id, status)
+            started += 1
+
+    await interaction.followup.send(
+        f"▶ 一括代行開始: {started} 台 / 稼働中スキップ {skipped} 台",
+        ephemeral=True)
+
+
+@bot.tree.command(name="一括停止",
+                  description="(管理者) 稼働中の代行を一斉停止")
+@app_commands.default_permissions(administrator=True)
+async def psp_bulk_stop(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    count = 0
+    for uid, m in bot.statuses.items():
+        for lid, st in m.items():
+            if st.running:
+                st.request_stop("bulk_stop")
+                count += 1
+    await interaction.response.send_message(
+        f"🛑 一括停止要求: {count} 台", ephemeral=True)
 
 
 @bot.tree.command(name="エナジー切替",
