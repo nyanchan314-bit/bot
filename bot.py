@@ -290,9 +290,6 @@ class PayConfirmView(discord.ui.View):
                 "支払い待ちの注文がありません", ephemeral=True)
 
 
-# ---------------------------------------------------------------------------
-# 進捗表示フォーマット & runner
-# ---------------------------------------------------------------------------
 def _format_progress(st: VroadStatus) -> str:
     s = st.stats
     state = "▶ 稼働中" if st.running else "■ 停止"
@@ -310,7 +307,6 @@ def _make_on_event(user: discord.abc.Messageable,
                    status: VroadStatus,
                    laps: int,
                    product_label: str):
-    """DMへは自動送信しない。周回完了/終了だけ通知し、進捗詳細はボタン押下時のみ。"""
     delivered = {"count": 0}
 
     async def on_event(kind: str, payload: dict[str, Any]) -> None:
@@ -501,8 +497,6 @@ class DMControlView(discord.ui.View):
 
 
 class SalesPanel(discord.ui.View):
-    """販売パネル。顧客向けの商品ボタン + 管理者向けの一括操作ボタン。"""
-
     def __init__(self):
         super().__init__(timeout=None)
         defs = [
@@ -694,6 +688,127 @@ async def _do_status(interaction: discord.Interaction) -> None:
         value="```\n" + "\n".join(lines)[:3900] + "\n```",
         inline=False)
     embed.set_footer(text="個別詳細は各アカウントの DM 進捗確認ボタンで")
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# ★ 既存アカウントの Vロード解放 (チュートリアル未消化 / 未開放を一括解放)
+# ---------------------------------------------------------------------------
+async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
+    """1アカウントの Vロード解放を試みる。
+    戻り値: (成功したか, メッセージ)"""
+    from psp_client import PspClient, PspApiError
+
+    import proxy_pool
+    proxy = proxy_pool.acquire(acc.login_id)
+    try:
+        async with PspClient(
+            proxy=proxy,
+            login_id=acc.login_id,
+            token=acc.token,
+            device_unique_id=acc.device_unique_id,
+            d9_val=acc.d9_val or "error:empty uc.",
+            user_agent=acc.user_agent,
+        ) as c:
+            await c.login()
+
+            # チュートリアル未消化なら実行 (既に完了していても害はない)
+            try:
+                await c.complete_tutorial(user_name="プロスピA", team_id=acc.team_id or 12)
+            except PspApiError as e:
+                log.debug("[%s] complete_tutorial: %s", acc.login_id, e)
+
+            # 解放シーケンス
+            try:
+                await c.get_match_menu()
+            except PspApiError:
+                pass
+            try:
+                pv = await c.get_pennant_v2()
+            except PspApiError as e:
+                return False, f"GetPennantV2: {e}"
+            rem = int(pv.get("rem_cnt", 0) or 0)
+            if rem > 0:
+                return True, f"解放済 (rem_cnt={rem})"
+
+            try:
+                await c.abort_pennant()
+            except Exception:
+                pass
+            try:
+                await c.confirm_pennant_match(
+                    difficulty=RUNNER.default_difficulty,
+                    team_id=acc.team_id or RUNNER.default_team_id,
+                    pennant_kind=RUNNER.pennant_kind,
+                )
+            except PspApiError as e:
+                log.debug("[%s] ConfirmPennantMatch: %s", acc.login_id, e)
+            try:
+                await c.abort_pennant()
+            except Exception:
+                pass
+            try:
+                pv2 = await c.get_pennant_v2()
+            except PspApiError as e:
+                return False, f"GetPennantV2(2): {e}"
+            rem2 = int(pv2.get("rem_cnt", 0) or 0)
+            if rem2 > 0:
+                return True, f"解放成功 (rem_cnt={rem2})"
+            return False, "解放シーケンス後も rem_cnt=0"
+    except Exception as e:
+        return False, f"例外: {e!r}"
+
+
+@bot.tree.command(name="Vロード解放",
+                  description="(管理者) 登録済みアカウントの Vロードを一括解放する")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(台数="解放を試みる台数 (0=登録済み全部)")
+async def psp_unlock_vroad(interaction: discord.Interaction, 台数: int = 0) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    targets: list[Account] = []
+    for uid, accs in list(bot.store._data.items()):
+        for acc in accs:
+            if 台数 > 0 and len(targets) >= 台数:
+                break
+            targets.append(acc)
+
+    if not targets:
+        await interaction.followup.send("登録アカウントがありません", ephemeral=True)
+        return
+
+    results = await asyncio.gather(*[_unlock_vroad_one(a) for a in targets],
+                                   return_exceptions=True)
+    ok_list: list[str] = []
+    ng_list: list[str] = []
+    for acc, r in zip(targets, results):
+        if isinstance(r, Exception):
+            ng_list.append(f"{acc.login_id}: 例外 {r!r}")
+            continue
+        ok, msg = r
+        if ok:
+            ok_list.append(f"{acc.login_id}: {msg}")
+        else:
+            ng_list.append(f"{acc.login_id}: {msg}")
+
+    embed = discord.Embed(
+        title="🔓 Vロード解放 実行結果",
+        color=0x00C851 if ok_list else 0xFFA500,
+    )
+    embed.add_field(name="解放成功", value=f"{len(ok_list)} 台", inline=True)
+    embed.add_field(name="失敗/未開放", value=f"{len(ng_list)} 台", inline=True)
+    if ok_list:
+        embed.add_field(name="成功",
+                        value="```\n" + "\n".join(ok_list[:30])[:3500] + "\n```",
+                        inline=False)
+    if ng_list:
+        embed.add_field(name="失敗",
+                        value="```\n" + "\n".join(ng_list[:30])[:3500] + "\n```",
+                        inline=False)
+    embed.set_footer(text="解放後は /一括代行 で周回を開始できます")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
