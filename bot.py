@@ -3,6 +3,10 @@
 スラッシュコマンド (管理者のみ):
     /販売パネル     販売パネルを設置
     /新規発行       新規アカウント作成 → 引き継ぎ情報を DM (複数台並列可)
+    /エナジー切替   エナジー回復の使用/不使用切替
+    /価格設定       価格変更
+    /無料ロール     無料ロール設定
+    /paypayログイン1, /paypayログイン2, /paypay状態, /paypayログアウト
 
 顧客は一切スラッシュコマンドを使いません。
 販売パネルのボタン → 引き継ぎ入力 → 自動代行開始 → DM に進捗配信。
@@ -11,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import logging.handlers
 import time
@@ -659,37 +664,39 @@ async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
             continue
         ok_list.append(r)
 
-    # 成功分は1通のDMにまとめて送る
+    # 成功分は1つのテキストファイルにまとめてDM添付する
     if ok_list:
-        embeds = []
+        lines = []
         for idx, full in enumerate(ok_list, 1):
-            e = discord.Embed(
-                title=f"🆕 新規アカウント発行完了 ({idx}/{len(ok_list)})",
-                color=0x00C851)
-            e.add_field(name="login_id", value=f"`{full['login_id']}`", inline=True)
-            e.add_field(name="プレイヤー名", value=full.get("user_name", "-"), inline=True)
-            e.add_field(name="端末プロファイル", value=full.get("device_name", "-"), inline=True)
-            e.add_field(name="🔑 引き継ぎコード (trans_cd)",
-                        value=f"```\n{full.get('trans_cd', '-')}\n```", inline=False)
-            e.add_field(name="🔐 引き継ぎパスワード",
-                        value=f"```\n{full.get('trans_password', '-')}\n```", inline=False)
-            e.set_footer(text="この情報は絶対に他人に教えないでください")
-            embeds.append(e)
+            lines.append(f"===== #{idx} =====")
+            lines.append(f"login_id          : {full.get('login_id', '-')}")
+            lines.append(f"player_name       : {full.get('user_name', '-')}")
+            lines.append(f"device_name       : {full.get('device_name', '-')}")
+            lines.append(f"device_unique_id  : {full.get('device_unique_id', '-')}")
+            lines.append(f"user_agent        : {full.get('user_agent', '-')}")
+            lines.append(f"trans_cd          : {full.get('trans_cd', '-')}")
+            lines.append(f"trans_password    : {full.get('trans_password', '-')}")
+            lines.append("")
+        txt = "\n".join(lines)
+        filename = f"new_accounts_{int(time.time())}.txt"
+        file = discord.File(
+            fp=io.BytesIO(txt.encode("utf-8")), filename=filename)
         try:
-            for e in embeds:
-                await interaction.user.send(embed=e)
-            dm_note = f"成功 {len(ok_list)} 件の引き継ぎ情報を DM に送信"
-        except discord.HTTPException:
-            dm_note = "DM 送信失敗 (DM オフの可能性)"
+            await interaction.user.send(
+                content=f"🆕 新規アカウント発行完了: 成功 {len(ok_list)} 台",
+                file=file)
+            dm_note = f"成功 {len(ok_list)} 件を {filename} にまとめて DM 送信"
+        except discord.HTTPException as e:
+            dm_note = f"DM 送信失敗 ({e})"
     else:
         dm_note = "成功なし"
 
-    lines = [f"✅ 新規発行: 成功 {len(ok_list)} / 依頼 {n} 台"]
+    lines_out = [f"✅ 新規発行: 成功 {len(ok_list)} / 依頼 {n} 台"]
     if ng_list:
-        lines.append("❌ 失敗:")
-        lines.extend(f"  {x}" for x in ng_list[:10])
-    lines.append(dm_note)
-    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+        lines_out.append("❌ 失敗:")
+        lines_out.extend(f"  {x}" for x in ng_list[:10])
+    lines_out.append(dm_note)
+    await interaction.followup.send("\n".join(lines_out)[:1900], ephemeral=True)
 
 
 @bot.tree.command(name="エナジー切替",
