@@ -691,14 +691,9 @@ async def _do_status(interaction: discord.Interaction) -> None:
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-# ---------------------------------------------------------------------------
-# ★ 既存アカウントの Vロード解放 (チュートリアル未消化 / 未開放を一括解放)
-# ---------------------------------------------------------------------------
 async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
-    """1アカウントの Vロード解放を試みる。
-    戻り値: (成功したか, メッセージ)"""
+    """1アカウントの Vロード解放を試みる。"""
     from psp_client import PspClient, PspApiError
-
     import proxy_pool
     proxy = proxy_pool.acquire(acc.login_id)
     try:
@@ -711,14 +706,11 @@ async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
             user_agent=acc.user_agent,
         ) as c:
             await c.login()
-
-            # チュートリアル未消化なら実行 (既に完了していても害はない)
             try:
                 await c.complete_tutorial(user_name="プロスピA", team_id=acc.team_id or 12)
             except PspApiError as e:
                 log.debug("[%s] complete_tutorial: %s", acc.login_id, e)
 
-            # 解放シーケンス
             try:
                 await c.get_match_menu()
             except PspApiError:
@@ -759,7 +751,7 @@ async def _unlock_vroad_one(acc: Account) -> tuple[bool, str]:
         return False, f"例外: {e!r}"
 
 
-@bot.tree.command(name="Vロード解放",
+@bot.tree.command(name="vロード解放",
                   description="(管理者) 登録済みアカウントの Vロードを一括解放する")
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(台数="解放を試みる台数 (0=登録済み全部)")
