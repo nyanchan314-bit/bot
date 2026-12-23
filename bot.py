@@ -609,4 +609,306 @@ async def psp_panel(interaction: discord.Interaction) -> None:
     embed.add_field(
         name="📝 ご依頼の流れ",
         value=(
-            "
+            "1️⃣ 下のボタンから商品を選択\n"
+            "2️⃣ 引き継ぎコード (`trans_cd`, 8 文字) + パスワード入力\n"
+            "3️⃣ 自動代行開始、試合ごとの進捗は **DM にリアルタイム配信**\n"
+            "4️⃣ 完了後 DM で最終通知"
+        ),
+        inline=False)
+    embed.set_footer(text="👇 ご依頼はこちらから 👇")
+
+    await interaction.channel.send(embed=embed, view=SalesPanel())
+    await interaction.response.send_message("販売パネルを設置した", ephemeral=True)
+
+
+# (顧客用スラッシュコマンドは廃止 — DM 内のボタンで操作完結)
+
+
+@bot.tree.command(name="新規発行",
+                  description="(管理者) 新規アカウント作成 → 引き継ぎコード/パスワードを DM")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(台数=f"同時に作成する台数 (既定 1 / 最大 {RUNNER.max_concurrent_signup})")
+async def psp_create(interaction: discord.Interaction, 台数: int = 1) -> None:
+    if not _is_admin(interaction):
+        await _send_or_dm(interaction, "❌ 管理者権限が必要です")
+        return
+    from account_creator import create_full_account
+
+    max_n = max(1, int(RUNNER.max_concurrent_signup))
+    n = max(1, min(int(台数), max_n))
+    await interaction.response.defer(ephemeral=True)
+
+    async def _one():
+        async with bot.signup_sem:
+            return await create_full_account()
+
+    results = await asyncio.gather(*[_one() for _ in range(n)],
+                                   return_exceptions=True)
+
+    ok_list: list[dict[str, Any]] = []
+    ng_list: list[str] = []
+    for i, r in enumerate(results, 1):
+        if isinstance(r, Exception):
+            ng_list.append(f"#{i}: 例外 {r!r}")
+            continue
+        if not isinstance(r, dict):
+            ng_list.append(f"#{i}: 不正な戻り値 {type(r).__name__}")
+            continue
+        if not r.get("ok"):
+            ng_list.append(f"#{i}: " + " / ".join(r.get("errors", []))[:300])
+            continue
+        ok_list.append(r)
+
+    # 成功分は1通のDMにまとめて送る
+    if ok_list:
+        embeds = []
+        for idx, full in enumerate(ok_list, 1):
+            e = discord.Embed(
+                title=f"🆕 新規アカウント発行完了 ({idx}/{len(ok_list)})",
+                color=0x00C851)
+            e.add_field(name="login_id", value=f"`{full['login_id']}`", inline=True)
+            e.add_field(name="プレイヤー名", value=full.get("user_name", "-"), inline=True)
+            e.add_field(name="端末プロファイル", value=full.get("device_name", "-"), inline=True)
+            e.add_field(name="🔑 引き継ぎコード (trans_cd)",
+                        value=f"```\n{full.get('trans_cd', '-')}\n```", inline=False)
+            e.add_field(name="🔐 引き継ぎパスワード",
+                        value=f"```\n{full.get('trans_password', '-')}\n```", inline=False)
+            e.set_footer(text="この情報は絶対に他人に教えないでください")
+            embeds.append(e)
+        try:
+            for e in embeds:
+                await interaction.user.send(embed=e)
+            dm_note = f"成功 {len(ok_list)} 件の引き継ぎ情報を DM に送信"
+        except discord.HTTPException:
+            dm_note = "DM 送信失敗 (DM オフの可能性)"
+    else:
+        dm_note = "成功なし"
+
+    lines = [f"✅ 新規発行: 成功 {len(ok_list)} / 依頼 {n} 台"]
+    if ng_list:
+        lines.append("❌ 失敗:")
+        lines.extend(f"  {x}" for x in ng_list[:10])
+    lines.append(dm_note)
+    await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+
+@bot.tree.command(name="エナジー切替",
+                  description="自分の登録アカウントのエナジー回復 使用/不使用を切り替える")
+async def psp_energy_toggle(interaction: discord.Interaction) -> None:
+    accs = bot.store.list(interaction.user.id)
+    if not accs:
+        await interaction.response.send_message(
+            "登録済みアカウントがありません", ephemeral=True)
+        return
+    new_val = not accs[0].use_energy
+    for a in accs:
+        a.use_energy = new_val
+        bot.store.update(a)
+    await interaction.response.send_message(
+        f"⚡ エナジー回復を **{'使用する' if new_val else '使用しない'}** に切り替えました"
+        f" (対象 {len(accs)} アカウント / 次の試合から反映)",
+        ephemeral=True)
+
+
+class PayPayLoginModal(discord.ui.Modal, title="PayPayログイン (運営用)"):
+    phone = discord.ui.TextInput(
+        label="電話番号", placeholder="09012345678", required=True,
+        min_length=10, max_length=15)
+    passcode = discord.ui.TextInput(
+        label="パスワード", required=True, min_length=4, max_length=64)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if pp is None:
+            await interaction.response.send_message(
+                "❌ PayPayライブラリが読み込めていません", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            client = await pp.start_login(self.phone.value.strip(),
+                                          self.passcode.value)
+        except Exception as e:
+            msg = pp.error_message(e) if hasattr(pp, "error_message") else str(e)
+            await interaction.followup.send(f"❌ ログイン1失敗: {msg}", ephemeral=True)
+            return
+        bot.paypay_pending_login[interaction.user.id] = client
+        await interaction.followup.send(
+            "📩 PayPayから SMS でワンタイムリンク (OTL) が届きます。\n"
+            "届いたら、そのURLを `/paypayログイン2` に貼ってください。\n"
+            "-# リンクの有効時間は短めです。届いたらすぐ進めてください。"
+            "Botを再起動するとログイン1からやり直しです。",
+            ephemeral=True)
+
+
+@bot.tree.command(name="paypayログイン1",
+                  description="(管理者) 運営PayPayログイン 第1段階 (電話番号+パスワード)")
+@app_commands.default_permissions(administrator=True)
+async def psp_paypay_login1(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    await interaction.response.send_modal(PayPayLoginModal())
+
+
+@bot.tree.command(name="paypayログイン2",
+                  description="(管理者) 運営PayPayログイン 第2段階 (SMSのOTL URLを貼る)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(otl_url="SMSに届いたワンタイムリンクのURL")
+async def psp_paypay_login2(interaction: discord.Interaction, otl_url: str) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    client = bot.paypay_pending_login.get(interaction.user.id)
+    if client is None or pp is None:
+        await interaction.response.send_message(
+            "❌ 先に /paypayログイン1 を実行してください", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await pp.login_with_otl(client, otl_url.strip())
+    except Exception as e:
+        msg = pp.error_message(e) if hasattr(pp, "error_message") else str(e)
+        await interaction.followup.send(f"❌ ログイン2失敗: {msg}", ephemeral=True)
+        return
+    bot.paypay_pending_login.pop(interaction.user.id, None)
+    await interaction.followup.send(
+        "✅ PayPayログイン完了。以後の注文は「支払い確認後に開始」になります",
+        ephemeral=True)
+
+
+@bot.tree.command(name="paypay状態",
+                  description="(管理者) 運営PayPayのログイン状態と残高を確認")
+@app_commands.default_permissions(administrator=True)
+async def psp_paypay_status(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    if not _paypay_ready():
+        await interaction.response.send_message(
+            "PayPay未ログインです (/paypayログイン1 から設定してください)", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        bal = await pp.get_balance()
+        await interaction.followup.send(f"✅ ログイン済み\n残高情報: `{bal}`", ephemeral=True)
+    except Exception as e:
+        await interaction.followup.send(f"ログイン済み (残高取得は失敗: {e})", ephemeral=True)
+
+
+@bot.tree.command(name="paypayログアウト",
+                  description="(管理者) 運営PayPayからログアウト (保存トークンを削除)")
+@app_commands.default_permissions(administrator=True)
+async def psp_paypay_logout(interaction: discord.Interaction) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    if pp is None:
+        await interaction.response.send_message(
+            "PayPayライブラリが読み込めていないため、この環境ではログアウトできません",
+            ephemeral=True)
+        return
+    if not pp.is_ready():
+        await interaction.response.send_message("ℹ️ PayPayにはログインしていません", ephemeral=True)
+        return
+    pp.clear_record()
+    bot.paypay_pending_login.pop(interaction.user.id, None)
+    await interaction.response.send_message(
+        "✅ PayPayからログアウトしました (保存していたトークンを削除)。\n"
+        "再び使うときは `/paypayログイン1` からやり直してください。\n"
+        "※ ログアウト中は注文時の支払い確認が無効になり、注文は即開始になります",
+        ephemeral=True)
+
+
+@bot.tree.command(name="価格設定",
+                  description="(管理者) Vロードの価格を変更 / 引数なしで現在価格を表示")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(rank_price="★1〜★8 各1回 日本一 の価格 (円)",
+                       laps10_price="★M 10周あたりの価格 (円)")
+async def psp_price(interaction: discord.Interaction,
+                    rank_price: int = None,
+                    laps10_price: int = None) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    changed = []
+    if rank_price is not None:
+        if rank_price < 0:
+            await interaction.response.send_message("価格は0円以上で指定してください", ephemeral=True)
+            return
+        PRICES["rank"] = rank_price
+        changed.append(f"★1〜★8: {rank_price}円")
+    if laps10_price is not None:
+        if laps10_price < 0:
+            await interaction.response.send_message("価格は0円以上で指定してください", ephemeral=True)
+            return
+        PRICES["laps10"] = laps10_price
+        changed.append(f"★M 10周: {laps10_price}円")
+    if changed:
+        _save_prices()
+        msg = "💰 価格を変更しました\n" + "\n".join(changed)
+        msg += "\n※ パネルの表示は /販売パネル の再設置で反映されます (請求額は即反映)"
+    else:
+        msg = (f"💰 現在の価格\n★1〜★8 各1回 日本一: {PRICES['rank']}円\n"
+               f"★M 10周あたり: {PRICES['laps10']}円")
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(name="無料ロール",
+                  description="指定ロールの人を無料・無制限にする設定 (管理者用)")
+@app_commands.describe(role="無料にするロール (省略時は現在の設定を表示)",
+                       off="Trueにすると無料ロールを解除します")
+@app_commands.default_permissions(administrator=True)
+async def psp_free_role(interaction: discord.Interaction,
+                        role: discord.Role = None,
+                        off: bool = False) -> None:
+    if not _is_admin(interaction):
+        await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
+        return
+    if off:
+        FREE_ROLE["role_id"] = 0
+        _save_free_role()
+        await interaction.response.send_message(
+            "✅ 無料ロールを解除しました（全員通常料金）", ephemeral=True)
+        return
+    if role is not None:
+        FREE_ROLE["role_id"] = int(role.id)
+        _save_free_role()
+        await interaction.response.send_message(
+            f"✅ 無料ロールを {role.mention} に設定しました。"
+            "このロールの人は支払いなしで何度でも注文できます", ephemeral=True)
+        return
+    rid = FREE_ROLE["role_id"]
+    msg = (f"現在の無料ロール: <@&{rid}>" if rid
+           else "無料ロールは未設定です（全員通常料金）")
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@tasks.loop(minutes=10)
+async def daily_reset_loop() -> None:
+    now = time.time()
+    for uid, accs in list(bot.store._data.items()):
+        touched = False
+        for a in accs:
+            if now - a.daily_reset_ts > 24 * 3600:
+                a.daily_count = 0
+                a.daily_reset_ts = now
+                touched = True
+        if touched:
+            bot.store._save()
+
+
+@bot.event
+async def on_ready() -> None:
+    log.info("ready as %s", bot.user)
+    if not daily_reset_loop.is_running():
+        daily_reset_loop.start()
+
+
+def main() -> None:
+    if not TOKEN:
+        print("DISCORD_TOKEN を .env に入れてください (.env.example を参考に)")
+        return
+    bot.run(TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()
