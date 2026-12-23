@@ -290,6 +290,9 @@ class PayConfirmView(discord.ui.View):
                 "支払い待ちの注文がありません", ephemeral=True)
 
 
+# ---------------------------------------------------------------------------
+# 進捗表示フォーマット & runner
+# ---------------------------------------------------------------------------
 def _format_progress(st: VroadStatus) -> str:
     s = st.stats
     state = "▶ 稼働中" if st.running else "■ 停止"
@@ -303,35 +306,27 @@ def _format_progress(st: VroadStatus) -> str:
     )
 
 
-async def _send_status_dm(user: discord.abc.Messageable, st: VroadStatus) -> None:
-    try:
-        await user.send(_format_progress(st))
-    except discord.HTTPException:
-        pass
-
-
 def _make_on_event(user: discord.abc.Messageable,
                    status: VroadStatus,
                    laps: int,
                    product_label: str):
+    """DMへは自動送信しない。周回完了/終了だけ通知し、進捗詳細はボタン押下時のみ。"""
     delivered = {"count": 0}
 
     async def on_event(kind: str, payload: dict[str, Any]) -> None:
-        if kind in ("vroad_status", "match_done", "long_break", "stamina_wait",
-                    "energy_recovered", "gift_energy_claimed", "relogin",
-                    "rpc_error", "session_break"):
-            await _send_status_dm(user, status)
         if kind == "vroad_status" and payload.get("rem_cnt") == 0:
             delivered["count"] += 1
             try:
-                await user.send(f"🏆 {delivered['count']}/{laps} 周完了")
+                await user.send(
+                    f"🏆 `{status.account.login_id}` {delivered['count']}/{laps} 周完了")
             except discord.HTTPException:
                 pass
             if delivered["count"] >= laps:
                 status.request_stop(f"目標 {laps} 周達成")
         elif kind == "session_end":
             try:
-                await user.send(f"✅ `{status.account.login_id}` 代行完了 ({delivered['count']}/{laps})")
+                await user.send(
+                    f"✅ `{status.account.login_id}` 代行完了 ({delivered['count']}/{laps})")
             except discord.HTTPException:
                 pass
             bot.store.remove(status.account.discord_user_id, status.account.login_id)
@@ -468,7 +463,7 @@ async def _execute_order(interaction: discord.Interaction,
     await interaction.followup.send(
         f"✅ {product_label} 代行開始\n"
         f"login_id = `{res['login_id']}` 周回 {laps} 料金 {price:,} 円\n"
-        f"進捗は DM に流します",
+        f"進捗は DM の 📊 進捗確認 ボタンから確認できます",
         ephemeral=True)
 
 
@@ -510,7 +505,6 @@ class SalesPanel(discord.ui.View):
 
     def __init__(self):
         super().__init__(timeout=None)
-        # 顧客向けボタン
         defs = [
             ("buy_rank",     f"★1〜★8 各1回 日本一 ({PRICES['rank']}円)", discord.ButtonStyle.danger,    self.buy_rank),
             ("buy_m10",      f"★M 10周 ({PRICES['laps10']}円)",            discord.ButtonStyle.primary,   self.buy_m10),
@@ -523,7 +517,6 @@ class SalesPanel(discord.ui.View):
             btn = discord.ui.Button(label=label, style=style, custom_id=cid)
             btn.callback = cb
             self.add_item(btn)
-        # 管理者向け一括操作ボタン
         admin_defs = [
             ("panel_bulk_run",  "⚡ 一括周回",   discord.ButtonStyle.success,   self.bulk_run),
             ("panel_status",    "📊 状況確認",   discord.ButtonStyle.secondary, self.status_check),
@@ -552,7 +545,6 @@ class SalesPanel(discord.ui.View):
     async def buy_rank_energy(self, interaction: discord.Interaction):
         await interaction.response.send_modal(_build_lap_takeover_modal(1, True, "★1〜★8 エナジー有")())
 
-    # ---- 管理者向け一括操作 ----
     async def bulk_run(self, interaction: discord.Interaction):
         if not _is_admin(interaction):
             await interaction.response.send_message("❌ 管理者権限が必要です", ephemeral=True)
@@ -762,7 +754,7 @@ async def psp_panel(interaction: discord.Interaction) -> None:
         value=(
             "1️⃣ 下のボタンから商品を選択\n"
             "2️⃣ 引き継ぎコード (`trans_cd`, 8 文字) + パスワード入力\n"
-            "3️⃣ 自動代行開始、試合ごとの進捗は **DM にリアルタイム配信**\n"
+            "3️⃣ 自動代行開始、進捗は **DM の 📊 進捗確認 ボタン** で確認\n"
             "4️⃣ 完了後 DM で最終通知"
         ),
         inline=False)
