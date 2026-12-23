@@ -76,6 +76,24 @@ class VroadBot(commands.Bot):
 bot = VroadBot()
 
 
+# ---------------------------------------------------------------------------
+# Embed 安全ヘルパー (1024文字制限回避)
+# ---------------------------------------------------------------------------
+def _truncate_field(text: str, limit: int = 1000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit("\n", 1)[0] + "\n…(省略)"
+
+
+def _safe_add_field(embed: discord.Embed, name: str, lines: list[str],
+                    limit: int = 1000, inline: bool = False) -> None:
+    body = "\n".join(lines)
+    if len(body) > limit:
+        body = body[:limit].rsplit("\n", 1)[0] + "\n…(省略)"
+    if body:
+        embed.add_field(name=name, value="```\n" + body + "\n```", inline=inline)
+
+
 async def _send_or_dm(interaction: discord.Interaction, content: str,
                        ephemeral: bool = True) -> None:
     try:
@@ -577,6 +595,8 @@ async def _do_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> Non
                 user = interaction.client.get_user(uid) or interaction.user
                 _start_runner(acc, user, laps, "一括")
                 started_ids.append(acc.login_id)
+                # 401競合緩和: 起動を少しずつずらす
+                await asyncio.sleep(0.15)
             except Exception as e:
                 failed_ids.append(f"{acc.login_id} ({e!r})")
 
@@ -588,22 +608,11 @@ async def _do_bulk_run(interaction: discord.Interaction, 台数: int = 0) -> Non
     embed.add_field(name="稼働中スキップ", value=f"{len(skipped_ids)} 台", inline=True)
     embed.add_field(name="失敗", value=f"{len(failed_ids)} 台", inline=True)
     if started_ids:
-        embed.add_field(
-            name="開始した login_id",
-            value="```\n" + "\n".join(started_ids[:40])
-                  + ("\n..." if len(started_ids) > 40 else "") + "\n```",
-            inline=False)
+        _safe_add_field(embed, "開始した login_id", started_ids, limit=1000)
     if skipped_ids:
-        embed.add_field(
-            name="スキップ (既に稼働中)",
-            value="```\n" + "\n".join(skipped_ids[:20])
-                  + ("\n..." if len(skipped_ids) > 20 else "") + "\n```",
-            inline=False)
+        _safe_add_field(embed, "スキップ (既に稼働中)", skipped_ids, limit=1000)
     if failed_ids:
-        embed.add_field(
-            name="失敗",
-            value="```\n" + "\n".join(failed_ids[:10]) + "\n```",
-            inline=False)
+        _safe_add_field(embed, "失敗", failed_ids, limit=1000)
     embed.set_footer(text="詳細は 📊 状況確認 で確認できます")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -623,11 +632,7 @@ async def _do_bulk_stop(interaction: discord.Interaction) -> None:
         color=0xFF3B30,
     )
     if stopped_ids:
-        embed.add_field(
-            name="停止要求した login_id",
-            value="```\n" + "\n".join(stopped_ids[:40])
-                  + ("\n..." if len(stopped_ids) > 40 else "") + "\n```",
-            inline=False)
+        _safe_add_field(embed, "停止要求した login_id", stopped_ids, limit=1000)
     embed.set_footer(text="実際の停止は現在の試合終了後です")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -683,10 +688,7 @@ async def _do_status(interaction: discord.Interaction) -> None:
             )
     if len(sorted_entries) > 25:
         lines.append(f"…他 {len(sorted_entries) - 25} 台 (省略)")
-    embed.add_field(
-        name="一覧 (稼働中を上位表示 / 最大25件)",
-        value="```\n" + "\n".join(lines)[:3900] + "\n```",
-        inline=False)
+    _safe_add_field(embed, "一覧 (稼働中を上位表示 / 最大25件)", lines, limit=1000)
     embed.set_footer(text="個別詳細は各アカウントの DM 進捗確認ボタンで")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -793,13 +795,9 @@ async def psp_unlock_vroad(interaction: discord.Interaction, 台数: int = 0) ->
     embed.add_field(name="解放成功", value=f"{len(ok_list)} 台", inline=True)
     embed.add_field(name="失敗/未開放", value=f"{len(ng_list)} 台", inline=True)
     if ok_list:
-        embed.add_field(name="成功",
-                        value="```\n" + "\n".join(ok_list[:30])[:3500] + "\n```",
-                        inline=False)
+        _safe_add_field(embed, "成功", ok_list, limit=1000)
     if ng_list:
-        embed.add_field(name="失敗",
-                        value="```\n" + "\n".join(ng_list[:30])[:3500] + "\n```",
-                        inline=False)
+        _safe_add_field(embed, "失敗", ng_list, limit=1000)
     embed.set_footer(text="解放後は /一括代行 で周回を開始できます")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
